@@ -2050,11 +2050,12 @@ createApp({
       });
 
       const viewportWidth = ref(typeof window !== "undefined" ? window.innerWidth : 1200);
-      const epubCanSpread = computed(() => viewportWidth.value >= 860);
+      const viewportHeight = ref(typeof window !== "undefined" ? window.innerHeight : 800);
+      const epubCanSpread = computed(() => viewportWidth.value >= 860 && viewportHeight.value >= 500);
 
-      /* 统一双页模式判定（EPUB / TXT / MD / UMD / AZW / PDF 画布通用，CHM 原版网页与窄屏手机除外） */
+      /* 统一双页模式判定（EPUB / TXT / MD / UMD / AZW / PDF 画布通用，CHM 原版网页与窄屏/矮横屏手机除外） */
       const isTwoPageMode = computed(() => {
-        if (prefs.epubSpread === "none" || viewportWidth.value < 860 || reader.chmWeb) return false;
+        if (prefs.epubSpread === "none" || !epubCanSpread.value || reader.chmWeb) return false;
         if (reader.kind === "epub") return true;
         if (reader.kind === "pdf") return !reader.pdfNativeMode;
         if (reader.kind === "text" || reader.kind === "md") return prefs.layoutMode === "paged";
@@ -2344,7 +2345,7 @@ createApp({
         const page = el ? el.querySelector(".reader-page") : null;
         if (!el || !page) return false;
         const clientW = el.clientWidth || Math.round(el.getBoundingClientRect().width) || 360;
-        const twoCol = prefs.epubSpread !== "none" && clientW >= 860;
+        const twoCol = prefs.epubSpread !== "none" && clientW >= 860 && viewportHeight.value >= 500;
         pagedColsPerPage = twoCol ? 2 : 1;
 
         let colW;
@@ -3203,7 +3204,7 @@ createApp({
         const availW = Math.max(240, rawStageW - padX);
         const availH = Math.max(200, rawStageH - padY);
 
-        const wantTwoPage = viewportWidth.value >= 860 && prefs.epubSpread !== "none";
+        const wantTwoPage = viewportWidth.value >= 860 && viewportHeight.value >= 500 && prefs.epubSpread !== "none";
         const maxW = wantTwoPage ? 1160 : 760;
         const w = Math.max(240, Math.floor(Math.min(availW, maxW) / 2) * 2);
         const h = Math.max(200, Math.floor(availH));
@@ -4472,15 +4473,31 @@ createApp({
           return;
         }
         try {
-          const r = req.call(target);
+          let r;
+          try {
+            r = req.call(target, { navigationUI: "hide" });
+          } catch (_optErr) {
+            r = req.call(target);
+          }
           if (r && typeof r.catch === "function") r.catch(() => showToast("无法进入全屏", "error"));
         } catch (_e) {
           showToast("无法进入全屏", "error");
         }
       }
 
+      let fullscreenRelayoutTimer = null;
       function onFullscreenChange() {
-        reader.isFullscreen = isFullscreenActive();
+        const active = isFullscreenActive();
+        reader.isFullscreen = active;
+        if (active && reader.open) {
+          reader.toolbarVisible = false;
+          reader.aaOpen = false;
+        }
+        onPdfWindowResize();
+        clearTimeout(fullscreenRelayoutTimer);
+        fullscreenRelayoutTimer = setTimeout(() => {
+          onPdfWindowResize();
+        }, 220);
       }
 
       async function closeReader(opts) {
@@ -4743,8 +4760,25 @@ createApp({
     }
 
     let pdfResizeTimer = null;
+    let pagedResizeTimer = null;
     function onPdfWindowResize() {
       viewportWidth.value = window.innerWidth || 1200;
+      viewportHeight.value = window.innerHeight || 800;
+      if (reader.open && (reader.kind === "text" || reader.kind === "md") && isPagedDom()) {
+        clearTimeout(pagedResizeTimer);
+        pagedResizeTimer = setTimeout(() => {
+          if (!reader.open || !isPagedDom()) return;
+          const anchor = (pagedAnchor && Number.isInteger(pagedAnchor.block))
+            ? Object.assign({}, pagedAnchor)
+            : captureAnchor();
+          if (anchor && anchor.block !== undefined) {
+            scrollToAnchor(anchor.block, anchor.blockOffset);
+          } else if (layoutPaged()) {
+            setPage(reader.page || 0, false);
+          }
+          updateReaderProgress();
+        }, 120);
+      }
       if (reader.open && reader.kind === "epub" && epubRenditionInstance) {
         clearTimeout(epubRelayoutTimer);
         epubRelayoutTimer = setTimeout(() => {
@@ -4755,6 +4789,8 @@ createApp({
       }
       if (!reader.open || reader.kind !== "pdf" || reader.pdfNativeMode || !pdfDocInstance) return;
       clearTimeout(pdfResizeTimer);
+      clearTimeout(pagedResizeTimer);
+      clearTimeout(fullscreenRelayoutTimer);
       pdfResizeTimer = setTimeout(() => {
         renderPdfPage(reader.current || 1);
       }, 180);

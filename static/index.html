@@ -15,7 +15,7 @@
   <link rel="apple-touch-icon" sizes="180x180" href="/static/img/apple-touch-icon.png?v=20261123">
   <link rel="manifest" href="/static/manifest.json?v=20261123">
   <link rel="stylesheet" href="/static/vendor/fonts/fonts.css?v=20261213f">
-  <link rel="stylesheet" href="/static/css/style.css?v=20261213f">
+  <link rel="stylesheet" href="/static/css/style.css?v=20261213g">
   <script>
     /* 首帧前同步主页主题，避免刷新时先闪白再变黑 */
     (function () {
@@ -356,7 +356,7 @@
 
   <!-- ===================== Apple Books Zen Reader 沉浸式阅读器 ===================== -->
   <transition name="reader-zoom">
-    <div class="reader" v-if="reader.open" :class="['reader-theme-' + readerThemeKey, 'reader-font-' + prefs.font, { 'reader-dark': readerThemeObj.dark, 'reader-oled': readerThemeObj.tint }]" :style="readerStyle">
+    <div class="reader" v-if="reader.open" :class="['reader-theme-' + readerThemeKey, 'reader-font-' + prefs.font, { 'reader-dark': readerThemeObj.dark, 'reader-oled': readerThemeObj.tint, 'reader-fullscreen': reader.isFullscreen }]" :style="readerStyle">
       <!-- 顶部悬浮毛玻璃工具栏 -->
       <header class="reader-toolbar" :class="{ 'toolbar-hidden': !reader.toolbarVisible }" @click.stop>
         <div class="rt-side rt-left">
@@ -598,7 +598,7 @@
             <button :class="{ active: prefs.layoutMode === 'scroll' }" @click="prefs.layoutMode = 'scroll'">上下滚动</button>
           </div>
         </div>
-        <div class="aa-row" v-if="viewportWidth >= 860 && (reader.kind === 'epub' || (reader.kind === 'pdf' && !reader.pdfNativeMode) || prefs.layoutMode === 'paged')">
+        <div class="aa-row" v-if="epubCanSpread && (reader.kind === 'epub' || (reader.kind === 'pdf' && !reader.pdfNativeMode) || prefs.layoutMode === 'paged')">
           <div class="aa-label">视图</div>
           <div class="seg">
             <button :class="{ active: prefs.epubSpread === 'auto' }" @click="setEpubSpread('auto')">双页并排</button>
@@ -1016,6 +1016,6 @@
   </transition>
 </div>
 
-<script type="module" src="/static/js/app.js?v=20261213f"></script>
+<script type="module" src="/static/js/app.js?v=20261213g"></script>
 </body>
 </html>

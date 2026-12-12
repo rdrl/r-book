@@ -3188,3 +3188,108 @@ html.oled .notes-book-card {
 html.oled .notes-item-row {
   background: #040404;
 }
+
+
+/* —— 20:9 安卓全面屏与全屏沉浸阅读适配 —— */
+html:fullscreen,
+html:-webkit-full-screen,
+body:fullscreen,
+body:-webkit-full-screen {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--r-bg, var(--bg));
+}
+
+.reader.reader-fullscreen {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  width: 100dvw;
+  height: 100vh;
+  height: 100dvh;
+}
+
+.reader.reader-fullscreen .reader-scroll.paged {
+  padding-top: max(22px, calc(12px + env(safe-area-inset-top)));
+  padding-bottom: max(28px, calc(18px + env(safe-area-inset-bottom)));
+}
+
+.reader.reader-fullscreen .epub-stage {
+  padding-top: max(22px, calc(12px + env(safe-area-inset-top)));
+  padding-bottom: max(24px, calc(16px + env(safe-area-inset-bottom)));
+}
+
+.reader.reader-fullscreen .pdf-stage {
+  padding-top: env(safe-area-inset-top);
+}
+
+.reader.reader-fullscreen .chm-stage {
+  top: env(safe-area-inset-top);
+}
+
+.aa-panel {
+  max-height: calc(100dvh - 68px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* 竖屏 19:9 ~ 21:9（含主流 20:9）安卓全面屏适配 */
+@media (max-width: 540px) and (max-aspect-ratio: 9/17) {
+  .reader.reader-fullscreen .reader-scroll.paged {
+    padding-top: max(32px, calc(10px + env(safe-area-inset-top)));
+    padding-right: max(16px, env(safe-area-inset-right));
+    padding-bottom: max(30px, calc(18px + env(safe-area-inset-bottom)));
+    padding-left: max(16px, env(safe-area-inset-left));
+  }
+  .reader.reader-fullscreen .reader-scroll:not(.paged) {
+    padding-top: max(38px, calc(14px + env(safe-area-inset-top)));
+    padding-right: max(16px, env(safe-area-inset-right));
+    padding-bottom: max(48px, calc(24px + env(safe-area-inset-bottom)));
+    padding-left: max(16px, env(safe-area-inset-left));
+  }
+  .reader.reader-fullscreen .epub-stage {
+    padding-top: max(32px, calc(10px + env(safe-area-inset-top)));
+    padding-right: max(10px, env(safe-area-inset-right));
+    padding-bottom: max(28px, calc(18px + env(safe-area-inset-bottom)));
+    padding-left: max(10px, env(safe-area-inset-left));
+  }
+  .reader.reader-fullscreen .pdf-canvas-scroller {
+    padding: max(14px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) max(64px, calc(48px + env(safe-area-inset-bottom))) max(8px, env(safe-area-inset-left));
+  }
+  .reader.reader-fullscreen .reader-progress {
+    bottom: max(8px, env(safe-area-inset-bottom));
+    right: max(12px, env(safe-area-inset-right));
+  }
+}
+
+/* 横屏 19:9 ~ 21:9（含主流 20:9）安卓全面屏适配：保护左右挖孔安全区并压缩上下留白 */
+@media (max-height: 500px) and (min-aspect-ratio: 17/9) {
+  .reader-toolbar {
+    height: calc(44px + env(safe-area-inset-top));
+    padding-left: max(20px, env(safe-area-inset-left));
+    padding-right: max(20px, env(safe-area-inset-right));
+  }
+  .reader.reader-fullscreen .reader-scroll.paged {
+    padding-top: max(12px, env(safe-area-inset-top));
+    padding-right: max(36px, env(safe-area-inset-right));
+    padding-bottom: max(24px, env(safe-area-inset-bottom));
+    padding-left: max(36px, env(safe-area-inset-left));
+  }
+  .reader.reader-fullscreen .reader-scroll:not(.paged) {
+    padding-top: max(18px, env(safe-area-inset-top));
+    padding-right: max(36px, env(safe-area-inset-right));
+    padding-bottom: max(36px, env(safe-area-inset-bottom));
+    padding-left: max(36px, env(safe-area-inset-left));
+  }
+  .reader.reader-fullscreen .epub-stage {
+    padding-top: max(12px, env(safe-area-inset-top));
+    padding-right: max(36px, env(safe-area-inset-right));
+    padding-bottom: max(22px, env(safe-area-inset-bottom));
+    padding-left: max(36px, env(safe-area-inset-left));
+  }
+  .reader.reader-fullscreen .reader-progress {
+    bottom: max(6px, env(safe-area-inset-bottom));
+    right: max(36px, env(safe-area-inset-right));
+  }
+}
