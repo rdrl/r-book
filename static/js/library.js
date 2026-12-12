@@ -7,7 +7,7 @@ import {
   PAGE_SIZE_DEFAULT,
   PDFJS_CMAP_URL,
   PDFJS_STANDARD_FONTS_URL,
-} from "./themes.js?v=20261207d";
+} from "./themes.js?v=20261213f";
 
 export const SORT_OPTIONS = [
   { key: "recent", label: "最近阅读" },

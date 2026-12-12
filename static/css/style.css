@@ -21,8 +21,8 @@
   --section-bg: #f5f5f7;
   --shadow-modal: 0 24px 80px rgba(0, 0, 0, 0.25);
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
-  --serif: "Songti SC", "STSong", "Noto Serif CJK SC", "Source Han Serif SC", "SimSun", serif;
-  --kai: "Kaiti SC", "STKaiti", "KaiTi", "Songti SC", serif;
+  --serif: "RBook Serif", "Songti SC", "STSong", "Noto Serif CJK SC", "Source Han Serif SC", "SimSun", serif;
+  --kai: "RBook Kai", "Kaiti SC", "STKaiti", "KaiTi", "RBook Serif", "Songti SC", serif;
   --mono: "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
 }
 
@@ -1724,7 +1724,7 @@ html.oled .modal-backdrop { background: rgba(0, 0, 0, 0.72); backdrop-filter: no
 }
 .markdown-body > *:first-child { margin-top: 0; }
 .markdown-body h1, .markdown-body h2, .markdown-body h3, .markdown-body h4 {
-  font-family: var(--font);
+  font-family: inherit;
   line-height: 1.35;
   font-weight: 700;
   margin: 1.8em 0 0.7em;

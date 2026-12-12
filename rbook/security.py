@@ -84,6 +84,8 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "same-origin")
         response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+        if request.url.path.startswith("/static/vendor/fonts/") and request.url.path.endswith(".woff2"):
+            response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
         return response
 
 

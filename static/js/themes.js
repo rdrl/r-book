@@ -41,10 +41,12 @@ export const READER_THEMES = [
 export const HOME_THEME_MODES = ["light", "dark", "oled"];
 export const HOME_THEME_COLORS = { light: "#f5f5f7", dark: "#1c1c1e", oled: "#000000" };
 
+export const READER_FONTS_CSS_URL = "/static/vendor/fonts/fonts.css?v=20261213f";
+
 export const READER_FONTS = [
-  { key: "serif", label: "宋体", css: '"Songti SC", "STSong", "Noto Serif CJK SC", "SimSun", serif' },
-  { key: "sans", label: "无衬线", css: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif' },
-  { key: "kai", label: "楷体", css: '"Kaiti SC", "STKaiti", "KaiTi", "Songti SC", serif' },
+  { key: "serif", label: "宋体", css: '"RBook Serif", "Songti SC", "STSong", "Noto Serif CJK SC", "SimSun", serif' },
+  { key: "sans", label: "无衬线", css: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif' },
+  { key: "kai", label: "楷体", css: '"RBook Kai", "Kaiti SC", "STKaiti", "KaiTi", "RBook Serif", "Songti SC", serif' },
 ];
 
 export const READER_WIDTH_OPTIONS = [
@@ -133,7 +135,7 @@ export function buildFrameThemeCss(t, opts) {
     epubRules.push("body { font-size: " + fontSize + "px !important; }");
   }
   if (fontCss) {
-    epubRules.push("body, body p, body div, body li, body dd, body dt, body blockquote, body td, body th { font-family: " + fontCss + " !important; }");
+    epubRules.push("body, body p, body div, body span, body a, body em, body strong, body b, body i, body li, body dd, body dt, body blockquote, body td, body th, body section, body article, body h1, body h2, body h3, body h4, body h5, body h6 { font-family: " + fontCss + " !important; }");
   }
   if (lineHeight > 0) {
     epubRules.push("body, body p, body div, body li, body dd, body dt, body blockquote, body td, body th { line-height: " + lineHeight + " !important; }");
@@ -144,15 +146,31 @@ export function buildFrameThemeCss(t, opts) {
 
 export function injectFrameTheme(doc, css) {
   if (!doc || !doc.documentElement) return;
+  const host = doc.head || doc.documentElement;
+  if (css && (css.includes("RBook Serif") || css.includes("RBook Kai"))) {
+    let link = doc.getElementById("rbook-fonts-link");
+    const fontHref = typeof window !== "undefined"
+      ? new URL(READER_FONTS_CSS_URL, window.location.href).href
+      : READER_FONTS_CSS_URL;
+    if (!link) {
+      link = createDocElement(doc, "link");
+      link.id = "rbook-fonts-link";
+      link.setAttribute("rel", "stylesheet");
+      link.setAttribute("href", fontHref);
+      host.appendChild(link);
+    } else if (link.getAttribute("href") !== fontHref) {
+      link.setAttribute("href", fontHref);
+    }
+  }
   let el = doc.getElementById("rbook-theme");
   if (!css) {
     if (el) el.remove();
     return;
   }
   if (!el) {
-    el = doc.createElement("style");
+    el = createDocElement(doc, "style");
     el.id = "rbook-theme";
-    (doc.head || doc.documentElement).appendChild(el);
+    host.appendChild(el);
   }
   if (el.textContent !== css) el.textContent = css;
   if (el.parentNode && el.parentNode.lastElementChild !== el) el.parentNode.appendChild(el);

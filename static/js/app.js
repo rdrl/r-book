@@ -28,9 +28,9 @@ import {
   initPdfWorker,
   injectFrameTheme,
   loadReaderPrefs,
-} from "./themes.js?v=20261207d";
+} from "./themes.js?v=20261213f";
 import { createRouter } from "./router.js?v=20261207";
-import { createLibraryStore } from "./library.js?v=20261207d";
+import { createLibraryStore } from "./library.js?v=20261213f";
 import { createNotesCenterStore } from "./notes_center.js?v=20261207";
 import { createSettingsStore } from "./settings.js?v=20261207";
 
