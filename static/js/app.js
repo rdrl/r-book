@@ -1,783 +1,249 @@
 /* ==========================================================================
-   R-Book · 前端主逻辑
-   - Phase 2：资料库过滤、实时文件夹漫游、后端宿主机目录树选择器、设置中心、进度同步
-   - Phase 3：TXT / UMD 按章阅读器、Markdown 专属阅读器、Aa 排版面板与四大护眼主题
-   - Phase 4：EPUB 与 PDF 原生流式阅读内核（严格隔离 Vue 3 响应式）及本地满血真封面渲染
-   - Phase 5：键盘快捷键、移动端三区手势、退出自动同步
-   - Phase 6：2万册大书库常驻内存分页与滚动懒加载、中文 PDF CMap 缺字修复、
-             100% 自动精准续读（isRestoringProgress 时序锁）、Apple Books 多书签系统
+   R-Book · 前端主入口 (Modular ES Architecture)
    ========================================================================== */
-(function () {
-  "use strict";
+import {
+  apiFetch,
+  clamp,
+  copyTextToClipboard as copyTextUtil,
+  escapeHtml,
+  extractScrollRatio,
+  formatBookmarkTime,
+  joinRelPath,
+  parseLocator,
+  postJson,
+  sanitizeHtml,
+} from "./api.js?v=20261207";
+import {
+  ANNOTATION_COLORS,
+  HOME_THEME_COLORS,
+  HOME_THEME_MODES,
+  KINDLE_EXTS,
+  READER_FONTS,
+  READER_PREFS_KEY,
+  READER_THEMES,
+  READER_WIDTH_OPTIONS,
+  READER_WIDTHS,
+  buildFrameThemeCss,
+  ensureFixedLayoutDocument,
+  initPdfWorker,
+  injectFrameTheme,
+  loadReaderPrefs,
+} from "./themes.js?v=20261207d";
+import { createRouter } from "./router.js?v=20261207";
+import { createLibraryStore } from "./library.js?v=20261207d";
+import { createNotesCenterStore } from "./notes_center.js?v=20261207";
+import { createSettingsStore } from "./settings.js?v=20261207";
 
-  const { createApp, ref, reactive, computed, watch, nextTick, markRaw, onMounted, onBeforeUnmount } = Vue;
+const { createApp, ref, reactive, computed, watch, nextTick, markRaw, onMounted, onBeforeUnmount } = window.Vue;
 
-  /* 显式配置同版本 PDF.js Worker、CMap 与标准字体 CDN 路径（防白屏 & 修复中文 CID 缺字死规） */
-  const PDFJS_VERSION = "3.11.174";
-  const PDFJS_CDN_BASE = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/" + PDFJS_VERSION + "/";
-  const PDFJS_CMAP_URL = PDFJS_CDN_BASE + "cmaps/";
-  const PDFJS_STANDARD_FONTS_URL = PDFJS_CDN_BASE + "standard_fonts/";
+initPdfWorker();
 
-  if (window.pdfjsLib && window.pdfjsLib.GlobalWorkerOptions) {
-    window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_CDN_BASE + "pdf.worker.min.js";
-  }
+let epubBookInstance = null;
+let epubRenditionInstance = null;
+let epubIsFixedLayout = false;
+let epubTurning = false;
+let epubRenderedAnnos = new Map();
+let epubLocationsTimer = null;
+let epubRelayoutTimer = null;
+let epubTypoTimer = null;
+let epubTransformResetTimer = null;
+let epubOverlayClearSelTimer = null;
+let epubTypoAnchorCfi = "";
+let epubWheelCooldownUntil = 0;
+let pdfDocInstance = null;
+let pdfRenderTasks = [];
+let pdfTextLayerTasks = [];
+let pdfRenderSeq = 0;
+let isRestoringProgress = false;
 
-  /* ==========================================================================
-     【DOM 与 Vue 3 响应式隔离死规】
-     EPUB.js 与 PDF.js 实例严禁放入 Vue ref() / reactive() 中！
-     统一保存在模块级普通非响应式变量中，彻底杜绝 Vue 3 Proxy 代理导致白屏。
-     ========================================================================== */
-  let epubBookInstance = null;
-  let epubRenditionInstance = null;
-  let pdfDocInstance = null;
-  let pdfRenderTask = null;
+createApp({
+  setup() {
+    const toast = reactive({ show: false, message: "", type: "info" });
+    let toastTimer = null;
+    let resumeBannerTimer = null;
+    let ignoreNextPopstate = false;
 
-  /* 精准续读时序保护锁：在异步加载与恢复上次阅读位置完成前，严禁将进度覆盖为 0% */
-  let isRestoringProgress = false;
-
-  const COVER_THEMES = ["white", "navy", "amber", "classic"];
-  const BOOK_EXTS = ["epub", "umd", "txt", "chm"];
-  const PAGE_SIZE_DEFAULT = 60;
-
-  /* ------------------------------ 通用请求封装 ------------------------------ */
-  async function apiFetch(url, options, timeoutMs) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs || 15000);
-    try {
-      const resp = await fetch(url, Object.assign({}, options || {}, { signal: controller.signal }));
-      const isJson = (resp.headers.get("content-type") || "").includes("application/json");
-      const body = isJson ? await resp.json() : await resp.text();
-      if (!resp.ok) {
-        const detail = isJson && body && body.detail ? body.detail : resp.statusText;
-        throw new Error(detail || ("HTTP " + resp.status));
-      }
-      return body;
-    } catch (err) {
-      if (err && err.name === "AbortError") {
-        throw new Error("请求超时");
-      }
-      throw err;
-    } finally {
-      clearTimeout(timer);
+    function showToast(message, type) {
+      toast.message = message;
+      toast.type = type || "info";
+      toast.show = true;
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { toast.show = false; }, 2800);
     }
-  }
 
-  function postJson(url, data, timeoutMs) {
-    return apiFetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(data || {}),
-    }, timeoutMs);
-  }
+    const themeMode = ref("light");
+    const isDark = computed(() => themeMode.value !== "light");
+    const router = createRouter();
 
-  function djb2(str) {
-    let h = 5381;
-    for (let i = 0; i < str.length; i++) {
-      h = ((h << 5) + h + str.charCodeAt(i)) >>> 0;
-    }
-    return h;
-  }
-
-  function escapeHtml(str) {
-    return String(str)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#39;");
-  }
-
-  /* DOMPurify 不可用时的兜底净化：在惰性文档中移除脚本类标签、事件属性与 javascript: 链接 */
-  function sanitizeHtml(html) {
-    if (window.DOMPurify && typeof window.DOMPurify.sanitize === "function") {
-      return window.DOMPurify.sanitize(html);
-    }
-    const doc = document.implementation.createHTMLDocument("");
-    const box = doc.createElement("div");
-    box.innerHTML = html;
-    box.querySelectorAll("script, iframe, object, embed, style, link, meta, form").forEach((el) => el.remove());
-    box.querySelectorAll("*").forEach((el) => {
-      Array.from(el.attributes).forEach((attr) => {
-        const name = attr.name.toLowerCase();
-        const value = (attr.value || "").trim().toLowerCase();
-        if (name.startsWith("on")) el.removeAttribute(attr.name);
-        if ((name === "href" || name === "src") && value.startsWith("javascript:")) el.removeAttribute(attr.name);
-      });
+    let notesStore = null;
+    const libraryStore = createLibraryStore({
+      Vue: window.Vue,
+      showToast,
+      router,
+      getReaderHooks: () => ({
+        getOpenRelKey: () => (reader.open && reader.book ? reader.book.rel_key : ""),
+        onPatchReaderBook: (relKey, state) => {
+          if (reader.book && reader.book.rel_key === relKey) {
+            if (state.status !== undefined) reader.book.status = state.status;
+            if (state.favorite !== undefined) reader.book.favorite = !!state.favorite;
+            if (state.progress !== undefined) reader.book.progress = state.progress;
+            if (state.locator !== undefined) reader.book.locator = state.locator;
+            if (Array.isArray(state.bookmarks)) {
+              reader.book.bookmarks = state.bookmarks;
+              reader.bookmarks = state.bookmarks.slice();
+            }
+          }
+        },
+        reloadActiveAnnotations: async () => {
+          if (reader.open && reader.book) {
+            await loadBookAnnotations(reader.book);
+          }
+        },
+      }),
+      onOpenNotes: () => {
+        if (notesStore) notesStore.loadGlobalNotes();
+      },
     });
-    return box.innerHTML;
-  }
 
-  /* 将 Markdown 中的相对资源路径与文档所在文件夹拼接为 rel_key */
-  function joinRelPath(folder, rel) {
-    let decoded = rel;
-    try { decoded = decodeURIComponent(rel); } catch (_e) { decoded = rel; }
-    const stack = (folder || "").split("/").filter(Boolean);
-    decoded.split("/").forEach((seg) => {
-      if (!seg || seg === ".") return;
-      if (seg === "..") { stack.pop(); return; }
-      stack.push(seg);
+    const {
+      books, recentBooks, collections, config, scanStatus, folderRefreshing, loading, loadingMore,
+      pagination, serverCounts, libraryContentEl, loadMoreSentinelEl,
+      view, activeFilter, sortBy, sortOptions, searchQuery, browseRoot, browseData,
+      coverFailed, menuKey, sidebarOpen, libraryNav,
+      filterCounts, visibleBooks, visibleDirs, pageTitle, pageSubtitle, showContinueReading,
+      coverTheme, shortTitle, sealChar, isNew, progressLabel,
+      patchBookCover, patchBookAnnotationCount, buildPdfDocumentParams,
+      loadLibrary, loadNextPage, onLibraryScroll, refreshLibrary, refreshCurrentFolder, selectFilter, changeSort,
+      browse, loadMoreBrowse, openFolders, openContainingFolder, openNotesView,
+      toggleMenu, patchLocalBook, adjustStatusCounts, setStatus, toggleFavorite, refreshRecentBooks,
+    } = libraryStore;
+
+    notesStore = createNotesCenterStore({
+      Vue: window.Vue,
+      libraryStore,
+      showToast,
+      openBookWithAnnotation: (bookObj, annoItem) => openBook(bookObj, annoItem),
     });
-    return stack.join("/");
-  }
 
-  function parseLocator(loc) {
-    if (loc === null || loc === undefined) return {};
-    if (typeof loc === "number" && !Number.isNaN(loc)) {
-      return { chapter: loc, page: loc };
+    const settingsStore = createSettingsStore({
+      Vue: window.Vue,
+      libraryStore,
+      notesStore,
+      showToast,
+      getReaderHooks: () => ({
+        reloadActiveAnnotations: async () => {
+          if (reader.open && reader.book) {
+            await loadBookAnnotations(reader.book);
+          }
+        },
+      }),
+    });
+
+    /* ------------------------------ 阅读器状态 ------------------------------ */
+    const readerThemes = READER_THEMES;
+    const readerFonts = READER_FONTS;
+    const readerWidthOptions = READER_WIDTH_OPTIONS;
+    const annotationColors = ANNOTATION_COLORS;
+    const prefs = reactive(loadReaderPrefs());
+    const readerScrollEl = ref(null);
+    const epubStageEl = ref(null);
+    const epubOverlayEl = ref(null);
+    const epubTouchMode = ref(
+      typeof window !== "undefined" && window.matchMedia
+        ? (window.matchMedia("(pointer: coarse)").matches || window.matchMedia("(hover: none)").matches)
+        : false
+    );
+    const noteTextareaEl = ref(null);
+    const reader = reactive({
+      open: false,
+      book: null,
+      kind: "text",
+      title: "",
+      author: "",
+      chapters: [],
+      current: 0,
+      total: 0,
+      chapterTitle: "",
+      content: "",
+      mdRawHtml: "",
+      mdHtml: "",
+      mdToc: [],
+      activeHeading: "",
+      epubToc: [],
+      epubCurrentCfi: "",
+      epubCurrentHref: "",
+      epubFixedLayout: false,
+      epubIsTwoPage: false,
+      epubSelecting: false,
+      pdfToc: [],
+      pdfScale: 1.0,
+      pdfPageInput: 1,
+      pdfRightPage: 0,
+      pdfRendering: false,
+      pdfNativeMode: false,
+      pdfInvertManual: null,
+      themePicked: false,
+      chmInvert: false,
+      loading: false,
+      error: "",
+      tocOpen: false,
+      drawerTab: "toc",
+      bookmarks: [],
+      annotations: [],
+      notesQuery: "",
+      notesFilter: "all",
+      currentScrollRatio: 0,
+      currentBlock: -1,
+      pageEndBlock: -1,
+      page: 0,
+      pages: 1,
+      aaOpen: false,
+      tocQuery: "",
+      progress: 0,
+      toolbarVisible: true,
+      isFullscreen: false,
+      resumeBanner: false,
+      resumeBannerText: "已为您自动定位至上次阅读位置",
+      pendingChapter: 0,
+      pendingScroll: 0,
+      chmWeb: false,
+      chmInfo: null,
+      chmPage: "",
+      chmPageTitle: "",
+      chmLoading: false,
+      chmCanBack: false,
+    });
+    const annoUi = reactive({
+      barOpen: false,
+      activeId: "",
+      editorOpen: false,
+      editingId: "",
+      draftColor: "red",
+      draftQuote: "",
+      draftNote: "",
+      initialNote: "",
+      draftLocator: null,
+      draftLabel: "",
+      draftProgress: 0,
+      saving: false,
+    });
+    const pendingSelection = ref(null);
+    let selectionSyncTimer = null;
+    const chmFrameEl = ref(null);
+    let chmHistoryStack = [];
+    let chmNavigatingBack = false;
+    let readerSaveTimer = null;
+    let readerScrollRaf = 0;
+    let readerLoadSeq = 0;
+
+    function triggerResumeBanner(customText) {
+      reader.resumeBannerText = customText || "已为您自动定位至上次阅读位置";
+      reader.resumeBanner = true;
+      clearTimeout(resumeBannerTimer);
+      resumeBannerTimer = setTimeout(() => {
+        reader.resumeBanner = false;
+      }, 2500);
     }
-    if (typeof loc === "object") return loc;
-    if (typeof loc === "string") {
-      const trimmed = loc.trim();
-      if (!trimmed) return {};
-      if (trimmed.startsWith("{")) {
-        try { return JSON.parse(trimmed) || {}; } catch (_e) { return {}; }
-      }
-      if (/^\d+$/.test(trimmed)) {
-        const n = Number(trimmed);
-        return { chapter: n, page: n };
-      }
-      if (trimmed.startsWith("epubcfi(")) {
-        return { type: "epub", cfi: trimmed };
-      }
-    }
-    return {};
-  }
-
-  function extractScrollRatio(locObj) {
-    if (!locObj || typeof locObj !== "object") return 0;
-    if (locObj.scrollRatio !== undefined && locObj.scrollRatio !== null) {
-      return clamp(Number(locObj.scrollRatio) || 0, 0, 1);
-    }
-    if (locObj.scroll !== undefined && locObj.scroll !== null) {
-      return clamp(Number(locObj.scroll) || 0, 0, 1);
-    }
-    return 0;
-  }
-
-  function clamp(val, min, max) {
-    return Math.min(max, Math.max(min, val));
-  }
-
-  const READER_PREFS_KEY = "rbook.readerPrefs";
-  const READER_WIDTHS = { narrow: "600px", medium: "720px", wide: "920px" };
-  const READER_THEMES = [
-    { key: "original", label: "Original", bg: "#ffffff", fg: "#1d1d1f", link: "#0071e3" },
-    { key: "quiet", label: "Quiet", bg: "#3a3a3c", fg: "#e5e5ea", link: "#64a8ff" },
-    { key: "paper", label: "Paper", bg: "#f8f1e3", fg: "#4a3b28", link: "#a35d17" },
-    { key: "bold", label: "Bold Night", bg: "#000000", fg: "#f2f2f2", link: "#0a84ff" },
-  ];
-  const READER_FONTS = [
-    { key: "serif", label: "宋体", css: '"Songti SC", "STSong", "Noto Serif CJK SC", "SimSun", serif' },
-    { key: "sans", label: "无衬线", css: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif' },
-    { key: "kai", label: "楷体", css: '"Kaiti SC", "STKaiti", "KaiTi", "Songti SC", serif' },
-  ];
-  const READER_WIDTH_OPTIONS = [
-    { key: "narrow", label: "窄" },
-    { key: "medium", label: "中" },
-    { key: "wide", label: "宽" },
-  ];
-
-  function loadReaderPrefs() {
-    const defaults = {
-      theme: "original",
-      font: "serif",
-      fontSize: 19,
-      lineHeight: 1.8,
-      width: "medium",
-      epubSpread: "auto",
-      layoutMode: "paged",
-    };
-    try {
-      const raw = localStorage.getItem(READER_PREFS_KEY);
-      if (!raw) return defaults;
-      const p = JSON.parse(raw) || {};
-      return {
-        theme: READER_THEMES.some((t) => t.key === p.theme) ? p.theme : defaults.theme,
-        font: READER_FONTS.some((f) => f.key === p.font) ? p.font : defaults.font,
-        fontSize: clamp(Number(p.fontSize) || defaults.fontSize, 15, 30),
-        lineHeight: clamp(Number(p.lineHeight) || defaults.lineHeight, 1.5, 2.2),
-        width: READER_WIDTHS[p.width] ? p.width : defaults.width,
-        epubSpread: p.epubSpread === "none" ? "none" : "auto",
-        layoutMode: p.layoutMode === "scroll" ? "scroll" : "paged",
-      };
-    } catch (_e) {
-      return defaults;
-    }
-  }
-
-  createApp({
-    setup() {
-      /* ------------------------------ 状态 ------------------------------ */
-      const books = ref([]);
-      const collections = ref([]);
-      const config = reactive({ media_dirs: [], cloud_restricted_mode: true, peer_sync_url: "" });
-      const scanStatus = reactive({ scanning: false, found_books: 0 });
-      const loading = ref(false);
-      const loadingMore = ref(false);
-
-      /* 2 万册大书库后端分页与统计计数状态 */
-      const pagination = reactive({
-        page: 1,
-        pageSize: PAGE_SIZE_DEFAULT,
-        total: 0,
-        hasMore: false,
-      });
-      const serverCounts = reactive({
-        all: 0,
-        want: 0,
-        finished: 0,
-        books: 0,
-        pdfs: 0,
-        markdown: 0,
-      });
-
-      const libraryContentEl = ref(null);
-      const loadMoreSentinelEl = ref(null);
-      let sentinelObserver = null;
-      let searchDebounceTimer = null;
-
-      const view = ref("library");          // 'library' | 'folders'
-      const activeFilter = ref("all");
-      const searchQuery = ref("");
-      const browseRoot = ref("");
-      const browseData = reactive({ current_path: "", breadcrumbs: [{ name: "全部文件夹", path: "" }], dirs: [], books: [] });
-
-      const coverFailed = reactive({});
-      const menuKey = ref(null);
-      const sidebarOpen = ref(false);
-      const isDark = ref(false);
-      const syncing = ref(false);
-
-      const settingsOpen = ref(false);
-      const savingConfig = ref(false);
-      const draft = reactive({ media_dirs: [], cloud_restricted_mode: true, peer_sync_url: "" });
-      const explorerOpen = ref(false);
-      const explorerLoading = ref(false);
-      const explorer = reactive({ current_path: "/", parent_path: null, shortcuts: [], dirs: [], warning: "" });
-      const importOpen = ref(false);
-      const importText = ref("");
-
-      const toast = reactive({ show: false, message: "", type: "info" });
-      let toastTimer = null;
-      let scanPollTimer = null;
-      let resumeBannerTimer = null;
-
-      /* 本地满血模式 PDF 首页封面渲染队列状态（纯非响应式控制变量） */
-      const pdfCoverAttempted = new Set();
-      let pdfCoverQueueRunning = false;
-
-      /* ------------------------------ 阅读器状态 ------------------------------ */
-      const readerThemes = READER_THEMES;
-      const readerFonts = READER_FONTS;
-      const readerWidthOptions = READER_WIDTH_OPTIONS;
-      const prefs = reactive(loadReaderPrefs());
-      const readerScrollEl = ref(null);
-      const reader = reactive({
-        open: false,
-        book: null,
-        kind: "text",          // 'text' | 'md' | 'epub' | 'pdf'
-        title: "",
-        author: "",
-        chapters: [],
-        current: 0,
-        total: 0,
-        chapterTitle: "",
-        content: "",
-        mdHtml: "",
-        mdToc: [],
-        activeHeading: "",
-        epubToc: [],
-        epubCurrentCfi: "",
-        epubCurrentHref: "",
-        pdfToc: [],
-        pdfScale: 1.0,
-        pdfPageInput: 1,
-        pdfRendering: false,
-        pdfNativeMode: false,
-        pdfInvertManual: null, // null 跟随暗色主题，true/false 手动指定
-        loading: false,
-        error: "",
-        tocOpen: false,
-        drawerTab: "toc",      // 'toc' | 'bookmarks'
-        bookmarks: [],
-        currentScrollRatio: 0,
-        currentBlock: -1,
-        pageEndBlock: -1,
-        page: 0,
-        pages: 1,
-        aaOpen: false,
-        tocQuery: "",
-        progress: 0,
-        toolbarVisible: true,
-        isFullscreen: false,
-        resumeBanner: false,
-        resumeBannerText: "已为您自动定位至上次阅读位置",
-        pendingChapter: 0,
-        pendingScroll: 0,
-        /* CHM 原版网页模式（保留 CHM 自带图片导航主页与超链接结构） */
-        chmWeb: false,
-        chmInfo: null,
-        chmPage: "",
-        chmPageTitle: "",
-        chmLoading: false,
-        chmCanBack: false,
-      });
-      const chmFrameEl = ref(null);
-      let chmHistoryStack = [];
-      let chmNavigatingBack = false;
-      let readerSaveTimer = null;
-      let readerScrollRaf = 0;
-      let readerLoadSeq = 0;
-
-      const libraryNav = [
-        { key: "all", label: "All", icon: "📚" },
-        { key: "want", label: "Want to Read", icon: "📌" },
-        { key: "finished", label: "Finished", icon: "✅" },
-        { key: "books", label: "Books", icon: "📖" },
-        { key: "pdfs", label: "PDFs", icon: "📄" },
-        { key: "markdown", label: "Markdown", icon: "📝" },
-      ];
-
-      function showToast(message, type) {
-        toast.message = message;
-        toast.type = type || "info";
-        toast.show = true;
-        clearTimeout(toastTimer);
-        toastTimer = setTimeout(() => { toast.show = false; }, 2800);
-      }
-
-      function triggerResumeBanner(customText) {
-        reader.resumeBannerText = customText || "已为您自动定位至上次阅读位置";
-        reader.resumeBanner = true;
-        clearTimeout(resumeBannerTimer);
-        resumeBannerTimer = setTimeout(() => {
-          reader.resumeBanner = false;
-        }, 2500);
-      }
-
-      /* ------------------------------ 过滤与分页计算 ------------------------------ */
-      function matchSearch(item) {
-        const q = searchQuery.value.trim().toLowerCase();
-        if (!q) return true;
-        const hay = ((item.title || item.name || "") + " " + (item.rel_key || item.path || "")).toLowerCase();
-        return hay.includes(q);
-      }
-
-      const filterCounts = computed(() => ({
-        all: serverCounts.all,
-        want: serverCounts.want,
-        finished: serverCounts.finished,
-        books: serverCounts.books,
-        pdfs: serverCounts.pdfs,
-        markdown: serverCounts.markdown,
-      }));
-
-      const visibleBooks = computed(() => {
-        if (view.value === "folders") {
-          return browseData.books.filter(matchSearch);
-        }
-        return books.value;
-      });
-
-      const visibleDirs = computed(() => {
-        if (view.value !== "folders") return [];
-        return browseData.dirs.filter(matchSearch);
-      });
-
-      const pageTitle = computed(() => {
-        if (view.value === "folders") {
-          const crumbs = browseData.breadcrumbs;
-          return crumbs.length > 1 ? crumbs[crumbs.length - 1].name : "Folders";
-        }
-        const nav = libraryNav.find((n) => n.key === activeFilter.value);
-        return nav ? nav.label : "All";
-      });
-
-      const pageSubtitle = computed(() => {
-        if (view.value === "folders") {
-          return visibleDirs.value.length + " 个文件夹 · " + visibleBooks.value.length + " 本";
-        }
-        if (pagination.total > visibleBooks.value.length) {
-          return "已显示 " + visibleBooks.value.length + " / 共 " + pagination.total + " 本";
-        }
-        return pagination.total + " 本";
-      });
-
-      /* ------------------------------ 封面渲染辅助 ------------------------------ */
-      function coverTheme(book) {
-        return COVER_THEMES[djb2(book.name || book.title || "") % COVER_THEMES.length];
-      }
-
-      function shortTitle(title, maxLen) {
-        const t = (title || "").trim();
-        return t.length > maxLen ? t.slice(0, maxLen - 1) + "…" : t;
-      }
-
-      function sealChar(book) {
-        const t = (book.title || "书").trim();
-        return t.charAt(0) || "书";
-      }
-
-      function isNew(book) {
-        return (!book.status || book.status === "new") && !book.progress;
-      }
-
-      function progressLabel(book) {
-        if (book.status === "finished") return "100%";
-        const p = Number(book.progress || 0);
-        return Math.round(p) + "%";
-      }
-
-      function patchBookCover(relKey, coverUrl) {
-        const apply = (list) => {
-          list.forEach((b) => {
-            if (b.rel_key === relKey) {
-              b.has_cover = true;
-              b.cover_url = coverUrl;
-              coverFailed[relKey] = false;
-            }
-          });
-        };
-        apply(books.value);
-        apply(browseData.books);
-      }
-
-      /* ==================================================================
-         本地满血模式专属特性：自动渲染 PDF 第 1 页生成 360px 真实封面
-         （显式注入 CMap 与标准字体配置，确保中文 PDF 首页文字完整渲染）
-         ================================================================== */
-      function buildPdfDocumentParams(relKey) {
-        return {
-          url: "/api/raw?path=" + encodeURIComponent(relKey),
-          rangeChunkSize: 65536,
-          cMapUrl: PDFJS_CMAP_URL,
-          cMapPacked: true,
-          standardFontDataUrl: PDFJS_STANDARD_FONTS_URL,
-          enableXfa: true,
-        };
-      }
-
-      async function renderSinglePdfCoverToServer(book) {
-        if (!window.pdfjsLib || !book || !book.rel_key) return;
-        let doc = null;
-        try {
-          const loadingTask = window.pdfjsLib.getDocument(buildPdfDocumentParams(book.rel_key));
-          doc = await loadingTask.promise;
-          const page = await doc.getPage(1);
-          const baseVp = page.getViewport({ scale: 1.0 });
-          const targetWidth = 360;
-          const scale = targetWidth / Math.max(baseVp.width, 1);
-          const vp = page.getViewport({ scale: scale });
-
-          const offCanvas = document.createElement("canvas");
-          offCanvas.width = Math.round(vp.width);
-          offCanvas.height = Math.round(vp.height);
-          const ctx = offCanvas.getContext("2d", { alpha: false });
-          ctx.fillStyle = "#ffffff";
-          ctx.fillRect(0, 0, offCanvas.width, offCanvas.height);
-
-          await page.render({ canvasContext: ctx, viewport: vp }).promise;
-
-          const blob = await new Promise((resolve) => {
-            offCanvas.toBlob((b) => resolve(b), "image/jpeg", 0.85);
-          });
-          if (!blob) return;
-
-          const resp = await fetch("/api/cover/upload?path=" + encodeURIComponent(book.rel_key), {
-            method: "POST",
-            headers: { "Content-Type": "image/jpeg" },
-            body: blob,
-          });
-          if (resp.ok) {
-            const res = await resp.json();
-            if (res && res.cover_url) {
-              patchBookCover(book.rel_key, res.cover_url);
-            }
-          }
-        } catch (_e) {
-          /* 单个 PDF 封面生成失败静默跳过，保留仿真封面 */
-        } finally {
-          if (doc && typeof doc.destroy === "function") {
-            try { await doc.destroy(); } catch (_e) { /* ignore */ }
-          }
-        }
-      }
-
-      async function runLocalPdfCoverQueue() {
-        if (pdfCoverQueueRunning || config.cloud_restricted_mode || !window.pdfjsLib) return;
-        pdfCoverQueueRunning = true;
-        try {
-          const candidates = books.value.filter(
-            (b) => b.ext === "pdf" && !b.has_cover && !pdfCoverAttempted.has(b.rel_key)
-          );
-          for (let i = 0; i < candidates.length; i++) {
-            if (config.cloud_restricted_mode) break;
-            const b = candidates[i];
-            pdfCoverAttempted.add(b.rel_key);
-            await renderSinglePdfCoverToServer(b);
-          }
-        } finally {
-          pdfCoverQueueRunning = false;
-        }
-      }
-
-      /* ------------------------------ 2万册大书库分页与懒加载 ------------------------------ */
-      function applyConfig(cfg) {
-        if (!cfg) return;
-        config.media_dirs = Array.isArray(cfg.media_dirs) ? cfg.media_dirs.slice() : [];
-        config.cloud_restricted_mode = cfg.cloud_restricted_mode !== false;
-        config.peer_sync_url = cfg.peer_sync_url || "";
-      }
-
-      function applyServerCounts(countsObj, fallbackTotal) {
-        if (countsObj && typeof countsObj === "object") {
-          serverCounts.all = Number(countsObj.all || 0);
-          serverCounts.want = Number(countsObj.want || 0);
-          serverCounts.finished = Number(countsObj.finished || 0);
-          serverCounts.books = Number(countsObj.books || 0);
-          serverCounts.pdfs = Number(countsObj.pdfs || 0);
-          serverCounts.markdown = Number(countsObj.markdown || 0);
-        } else if (typeof fallbackTotal === "number") {
-          serverCounts.all = fallbackTotal;
-        }
-      }
-
-      async function loadLibrary(forceRefresh, appendPage) {
-        const isAppend = !!appendPage && !forceRefresh;
-        const targetPage = isAppend ? pagination.page + 1 : 1;
-
-        if (isAppend) {
-          if (loadingMore.value || loading.value || !pagination.hasMore) return;
-          loadingMore.value = true;
-        } else {
-          loading.value = true;
-        }
-
-        try {
-          const params = new URLSearchParams();
-          params.set("page", String(targetPage));
-          params.set("page_size", String(pagination.pageSize));
-          params.set("category", activeFilter.value || "all");
-          if (searchQuery.value.trim()) {
-            params.set("search", searchQuery.value.trim());
-          }
-          if (forceRefresh) {
-            params.set("refresh", "1");
-          }
-
-          const url = "/api/library?" + params.toString();
-          const data = await apiFetch(url, null, forceRefresh ? 90000 : 15000);
-          const incomingBooks = Array.isArray(data.books) ? data.books : [];
-
-          if (isAppend) {
-            const existingKeys = new Set(books.value.map((b) => b.rel_key));
-            const merged = books.value.slice();
-            incomingBooks.forEach((b) => {
-              if (!existingKeys.has(b.rel_key)) {
-                existingKeys.add(b.rel_key);
-                merged.push(b);
-              }
-            });
-            books.value = merged;
-          } else {
-            books.value = incomingBooks;
-            if (libraryContentEl.value) {
-              libraryContentEl.value.scrollTop = 0;
-            }
-          }
-
-          pagination.page = Number(data.page || targetPage);
-          pagination.total = Number(data.total !== undefined ? data.total : books.value.length);
-          pagination.hasMore = Boolean(
-            data.has_more !== undefined
-              ? data.has_more
-              : books.value.length < pagination.total
-          );
-
-          applyServerCounts(data.counts, pagination.total);
-          collections.value = Array.isArray(data.collections) ? data.collections : [];
-          applyConfig(data.config);
-
-          if (data.scan_status) {
-            scanStatus.scanning = !!data.scan_status.scanning;
-            scanStatus.found_books = data.scan_status.found_books || 0;
-            if (scanStatus.scanning) startScanPolling();
-          }
-
-          await nextTick();
-          setupSentinelObserver();
-
-          if (!config.cloud_restricted_mode) {
-            runLocalPdfCoverQueue();
-          }
-        } catch (err) {
-          showToast("载入资料库失败：" + err.message, "error");
-        } finally {
-          loading.value = false;
-          loadingMore.value = false;
-        }
-      }
-
-      function loadNextPage() {
-        if (view.value !== "library" || !pagination.hasMore || loading.value || loadingMore.value) {
-          return;
-        }
-        loadLibrary(false, true);
-      }
-
-      function onLibraryScroll(e) {
-        if (view.value !== "library" || !pagination.hasMore || loading.value || loadingMore.value) {
-          return;
-        }
-        const el = (e && e.target) || libraryContentEl.value;
-        if (!el) return;
-        const remaining = el.scrollHeight - el.scrollTop - el.clientHeight;
-        if (remaining < 360) {
-          loadNextPage();
-        }
-      }
-
-      function setupSentinelObserver() {
-        if (sentinelObserver) {
-          sentinelObserver.disconnect();
-          sentinelObserver = null;
-        }
-        if (typeof IntersectionObserver !== "function" || !loadMoreSentinelEl.value) {
-          return;
-        }
-        sentinelObserver = new IntersectionObserver(
-          (entries) => {
-            entries.forEach((entry) => {
-              if (entry.isIntersecting && view.value === "library" && pagination.hasMore && !loading.value && !loadingMore.value) {
-                loadNextPage();
-              }
-            });
-          },
-          {
-            root: libraryContentEl.value || null,
-            rootMargin: "280px 0px",
-            threshold: 0.01,
-          }
-        );
-        sentinelObserver.observe(loadMoreSentinelEl.value);
-      }
-
-      watch(searchQuery, () => {
-        if (view.value !== "library") return;
-        clearTimeout(searchDebounceTimer);
-        searchDebounceTimer = setTimeout(() => {
-          loadLibrary(false, false);
-        }, 220);
-      });
-
-      function startScanPolling() {
-        if (scanPollTimer) return;
-        scanPollTimer = setInterval(async () => {
-          try {
-            const st = await apiFetch("/api/library/status", null, 6000);
-            scanStatus.scanning = !!st.scanning;
-            scanStatus.found_books = st.found_books || 0;
-            if (!st.scanning) {
-              clearInterval(scanPollTimer);
-              scanPollTimer = null;
-              await loadLibrary(false, false);
-            }
-          } catch (_e) {
-            clearInterval(scanPollTimer);
-            scanPollTimer = null;
-          }
-        }, 1500);
-      }
-
-      async function refreshLibrary() {
-        await loadLibrary(true, false);
-        if (view.value === "folders") await browse(browseData.current_path);
-        showToast("书库已刷新：共 " + serverCounts.all + " 本", "success");
-      }
-
-      /* ------------------------------ 导航与文件夹漫游 ------------------------------ */
-      function selectFilter(key) {
-        const changed = view.value !== "library" || activeFilter.value !== key;
-        view.value = "library";
-        activeFilter.value = key;
-        sidebarOpen.value = false;
-        if (changed) {
-          loadLibrary(false, false);
-        }
-      }
-
-      async function browse(path) {
-        loading.value = true;
-        try {
-          const data = await apiFetch("/api/browse?path=" + encodeURIComponent(path || ""), null, 10000);
-          browseData.current_path = data.current_path || "";
-          browseData.breadcrumbs = Array.isArray(data.breadcrumbs) && data.breadcrumbs.length ? data.breadcrumbs : [{ name: "全部文件夹", path: "" }];
-          browseData.dirs = Array.isArray(data.dirs) ? data.dirs : [];
-          browseData.books = Array.isArray(data.books) ? data.books : [];
-          view.value = "folders";
-        } catch (err) {
-          showToast("打开文件夹失败：" + err.message, "error");
-        } finally {
-          loading.value = false;
-        }
-      }
-
-      async function openFolders(rootPath) {
-        browseRoot.value = rootPath || "";
-        sidebarOpen.value = false;
-        await browse(rootPath || "");
-      }
-
-      function openContainingFolder(book) {
-        menuKey.value = null;
-        const folder = book.folder || "";
-        browseRoot.value = folder.split("/")[0] || "";
-        browse(folder);
-      }
-
-      /* ------------------------------ 书籍状态与多书签同步 ------------------------------ */
-      function toggleMenu(book) {
-        menuKey.value = menuKey.value === book.rel_key ? null : book.rel_key;
-      }
-
-      function patchLocalBook(relKey, state) {
-        if (!relKey || !state) return;
-        const apply = (list) => {
-          list.forEach((b) => {
-            if (b.rel_key === relKey) {
-              if (state.status !== undefined) b.status = state.status;
-              if (state.progress !== undefined) b.progress = state.progress;
-              if (state.locator !== undefined) b.locator = state.locator;
-              if (Array.isArray(state.bookmarks)) b.bookmarks = state.bookmarks;
-              if (state.updated_at !== undefined) b.updated_at = state.updated_at;
-            }
-          });
-        };
-        apply(books.value);
-        apply(browseData.books);
-        if (reader.book && reader.book.rel_key === relKey) {
-          if (state.status !== undefined) reader.book.status = state.status;
-          if (state.progress !== undefined) reader.book.progress = state.progress;
-          if (state.locator !== undefined) reader.book.locator = state.locator;
-          if (Array.isArray(state.bookmarks)) {
-            reader.book.bookmarks = state.bookmarks;
-            reader.bookmarks = state.bookmarks.slice();
-          }
-        }
-      }
-
-      async function setStatus(book, status) {
-        menuKey.value = null;
-        try {
-          const res = await postJson("/api/state", { rel_key: book.rel_key, status: status });
-          patchLocalBook(book.rel_key, res.state);
-          loadLibrary(false, false);
-          const labels = { want: "已加入 Want to Read", finished: "已标记为 Finished", new: "已重置为 NEW" };
-          showToast(labels[status] || "状态已更新", "success");
-        } catch (err) {
-          showToast("更新状态失败：" + err.message, "error");
-        }
-      }
 
       /* ==================================================================
          Apple Books 级多书签 (Bookmarks) 系统
@@ -1031,20 +497,1513 @@
       }
 
       /* ==================================================================
+         Phase 7 · 划重点标记与笔记系统（TXT / UMD / MD / EPUB / PDF 全格式）
+         ================================================================== */
+      const canAnnotateCurrentBook = computed(() => {
+        if (!reader.open || !reader.book || reader.chmWeb) return false;
+        if (reader.kind === "pdf" && reader.pdfNativeMode) return false;
+        if (reader.kind === "epub" && reader.epubFixedLayout) return false;
+        return true;
+      });
+
+      const hasPendingSelection = computed(() => Boolean(pendingSelection.value && pendingSelection.value.quote));
+
+      const activeAnnoObj = computed(() => {
+        if (!annoUi.activeId) return null;
+        return (reader.annotations || []).find((a) => a.id === annoUi.activeId) || null;
+      });
+
+      const activeAnnoColor = computed(() => {
+        if (activeAnnoObj.value && activeAnnoObj.value.color) return activeAnnoObj.value.color;
+        return prefs.highlightColor || "red";
+      });
+
+      const notesOnlyCount = computed(() =>
+        (reader.annotations || []).filter((a) => String(a.note || "").trim().length > 0).length
+      );
+
+      const filteredAnnotations = computed(() => {
+        let list = Array.isArray(reader.annotations) ? reader.annotations.slice() : [];
+        if (reader.notesFilter === "notes") {
+          list = list.filter((a) => String(a.note || "").trim().length > 0);
+        }
+        const q = (reader.notesQuery || "").trim().toLowerCase();
+        if (q) {
+          list = list.filter((a) =>
+            String(a.quote || "").toLowerCase().includes(q) ||
+            String(a.note || "").toLowerCase().includes(q) ||
+            String(a.label || "").toLowerCase().includes(q)
+          );
+        }
+        return list.sort((a, b) => Number(b.updated_at || b.created_at || 0) - Number(a.updated_at || a.created_at || 0));
+      });
+
+      function annotationColorLabel(key) {
+        const found = ANNOTATION_COLORS.find((c) => c.key === key);
+        return found ? found.label : "粉红（默认）";
+      }
+
+      function copyTextToClipboard(text) {
+        return copyTextUtil(text, showToast);
+      }
+
+      function clearAllWindowSelections() {
+        try {
+          const s = window.getSelection ? window.getSelection() : null;
+          if (s && s.removeAllRanges) s.removeAllRanges();
+        } catch (_e) { /* ignore */ }
+        try {
+          if (epubRenditionInstance && typeof epubRenditionInstance.getContents === "function") {
+            (epubRenditionInstance.getContents() || []).forEach((c) => {
+              const s = c && c.window && c.window.getSelection ? c.window.getSelection() : null;
+              if (s && s.removeAllRanges) s.removeAllRanges();
+            });
+          }
+        } catch (_e) { /* ignore */ }
+        pendingSelection.value = null;
+        reader.epubSelecting = false;
+      }
+
+      function closeAnnoBar() {
+        annoUi.barOpen = false;
+        annoUi.activeId = "";
+      }
+
+      function closeNoteEditor() {
+        annoUi.editorOpen = false;
+        annoUi.editingId = "";
+        annoUi.draftNote = "";
+        annoUi.initialNote = "";
+        annoUi.draftQuote = "";
+        annoUi.draftLocator = null;
+      }
+
+      function requestCloseNoteEditor() {
+        if (!annoUi.editorOpen) return;
+        const dirty = String(annoUi.draftNote || "") !== String(annoUi.initialNote || "");
+        if (dirty && String(annoUi.draftNote || "").trim().length > 0) {
+          if (!window.confirm("当前笔记内容尚未保存，确定放弃修改吗？")) {
+            return;
+          }
+        }
+        closeNoteEditor();
+      }
+
+      function openExistingAnnotationBar(annoId) {
+        if (!annoId) return;
+        const found = (reader.annotations || []).find((a) => a.id === annoId);
+        if (!found) return;
+        reader.aaOpen = false;
+        reader.toolbarVisible = true;
+        annoUi.activeId = found.id;
+        annoUi.barOpen = true;
+      }
+
+      /* 计算 node 内某点到容器起点的纯文本字符偏移 */
+      function getTextOffsetInRoot(rootEl, targetNode, targetOffset) {
+        try {
+          const r = document.createRange();
+          r.setStart(rootEl, 0);
+          r.setEnd(targetNode, targetOffset);
+          return r.toString().length;
+        } catch (_e) {
+          return 0;
+        }
+      }
+
+      function normalizePdfRects(range, slotEl) {
+        const slotRect = slotEl.getBoundingClientRect();
+        if (!slotRect || slotRect.width <= 0 || slotRect.height <= 0) return [];
+        const rawRects = Array.from(range.getClientRects()).filter((r) => r.width > 1 && r.height > 1);
+        const norm = [];
+        for (let i = 0; i < rawRects.length; i++) {
+          const r = rawRects[i];
+          const x = clamp((r.left - slotRect.left) / slotRect.width, 0, 1);
+          const y = clamp((r.top - slotRect.top) / slotRect.height, 0, 1);
+          const x2 = clamp((r.right - slotRect.left) / slotRect.width, 0, 1);
+          const y2 = clamp((r.bottom - slotRect.top) / slotRect.height, 0, 1);
+          const w = x2 - x;
+          const h = y2 - y;
+          if (w < 0.002 || h < 0.002) continue;
+          norm.push({ x, y, w, h });
+        }
+        /* 合并同行紧邻碎块，减少 DOM 数量并让高亮色块圆润连续 */
+        norm.sort((a, b) => (Math.abs(a.y - b.y) < 0.008 ? a.x - b.x : a.y - b.y));
+        const merged = [];
+        for (let i = 0; i < norm.length; i++) {
+          const cur = norm[i];
+          const prev = merged.length ? merged[merged.length - 1] : null;
+          if (
+            prev &&
+            Math.abs(prev.y - cur.y) < Math.max(prev.h, cur.h) * 0.55 &&
+            Math.abs(prev.h - cur.h) < Math.max(prev.h, cur.h) * 0.65 &&
+            cur.x <= prev.x + prev.w + 0.012
+          ) {
+            const nx = Math.min(prev.x, cur.x);
+            const ny = Math.min(prev.y, cur.y);
+            const nx2 = Math.max(prev.x + prev.w, cur.x + cur.w);
+            const ny2 = Math.max(prev.y + prev.h, cur.y + cur.h);
+            prev.x = nx;
+            prev.y = ny;
+            prev.w = nx2 - nx;
+            prev.h = ny2 - ny;
+          } else {
+            merged.push({
+              x: Math.round(cur.x * 10000) / 10000,
+              y: Math.round(cur.y * 10000) / 10000,
+              w: Math.round(cur.w * 10000) / 10000,
+              h: Math.round(cur.h * 10000) / 10000,
+            });
+          }
+        }
+        return merged.map((m) => ({
+          x: Math.round(m.x * 10000) / 10000,
+          y: Math.round(m.y * 10000) / 10000,
+          w: Math.round(m.w * 10000) / 10000,
+          h: Math.round(m.h * 10000) / 10000,
+        }));
+      }
+
+      /* 从当前主文档捕获 TXT / MD / PDF 的精确选区快照 */
+      function captureCurrentWindowSelection() {
+        if (!canAnnotateCurrentBook.value) return null;
+        if (reader.kind === "epub") {
+          return captureCurrentEpubSelection();
+        }
+        const sel = window.getSelection ? window.getSelection() : null;
+        if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
+        const quote = String(sel.toString() || "").replace(/\r\n?/g, "\n").trim();
+        if (!quote) return null;
+        const range = sel.getRangeAt(0);
+
+        if (reader.kind === "text") {
+          const pageEl = readerScrollEl.value ? readerScrollEl.value.querySelector(".text-page") : null;
+          if (!pageEl || !pageEl.contains(range.commonAncestorContainer)) return null;
+          const paras = Array.from(pageEl.querySelectorAll("p[data-para-idx]"));
+          if (!paras.length) return null;
+
+          const findParaEl = (node) => {
+            const el = node && node.nodeType === 1 ? node : (node ? node.parentElement : null);
+            return el && el.closest ? el.closest("p[data-para-idx]") : null;
+          };
+          let sParaEl = findParaEl(range.startContainer);
+          let eParaEl = findParaEl(range.endContainer);
+          let startOffset = 0;
+          let endOffset = 0;
+
+          if (!sParaEl) {
+            sParaEl = paras.find((p) => range.intersectsNode(p));
+            startOffset = 0;
+          } else {
+            startOffset = getTextOffsetInRoot(sParaEl, range.startContainer, range.startOffset);
+          }
+          if (!eParaEl) {
+            for (let i = paras.length - 1; i >= 0; i--) {
+              if (range.intersectsNode(paras[i])) {
+                eParaEl = paras[i];
+                break;
+              }
+            }
+            endOffset = eParaEl ? (eParaEl.textContent || "").length : 0;
+          } else {
+            endOffset = getTextOffsetInRoot(eParaEl, range.endContainer, range.endOffset);
+          }
+          if (!sParaEl || !eParaEl) return null;
+          let startPara = Number(sParaEl.getAttribute("data-para-idx"));
+          let endPara = Number(eParaEl.getAttribute("data-para-idx"));
+          if (startPara > endPara || (startPara === endPara && startOffset > endOffset)) {
+            const tp = startPara; startPara = endPara; endPara = tp;
+            const to = startOffset; startOffset = endOffset; endOffset = to;
+          }
+          if (startPara === endPara && startOffset === endOffset) return null;
+
+          return {
+            kind: "text",
+            quote: quote,
+            label: buildCurrentBookmarkLabel(),
+            progress: Number(reader.progress || 0),
+            locator: {
+              type: "text",
+              chapter: reader.current || 0,
+              startPara: startPara,
+              startOffset: startOffset,
+              endPara: endPara,
+              endOffset: endOffset,
+              block: startPara + 1,
+              blockOffset: 0,
+            },
+          };
+        }
+
+        if (reader.kind === "md") {
+          const mdEl = readerScrollEl.value ? readerScrollEl.value.querySelector(".markdown-body") : null;
+          if (!mdEl || !mdEl.contains(range.commonAncestorContainer)) return null;
+          let start = getTextOffsetInRoot(mdEl, range.startContainer, range.startOffset);
+          let end = getTextOffsetInRoot(mdEl, range.endContainer, range.endOffset);
+          if (start > end) { const t = start; start = end; end = t; }
+          if (start === end) return null;
+          const blocks = readerBlocks();
+          let blockIdx = 0;
+          for (let i = 0; i < blocks.length; i++) {
+            if (range.intersectsNode(blocks[i])) { blockIdx = i; break; }
+          }
+          return {
+            kind: "md",
+            quote: quote,
+            label: buildCurrentBookmarkLabel(),
+            progress: Number(reader.progress || 0),
+            locator: {
+              type: "md",
+              start: start,
+              end: end,
+              block: blockIdx,
+              blockOffset: 0,
+            },
+          };
+        }
+
+        if (reader.kind === "pdf") {
+          const startEl = range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement;
+          const textLayer = startEl && startEl.closest ? startEl.closest(".pdf-text-layer") : null;
+          if (!textLayer) return null;
+          const slotEl = textLayer.closest(".pdf-page-slot");
+          if (!slotEl) return null;
+          const pageNum = Number(textLayer.getAttribute("data-pdf-page") || reader.current || 1);
+          const rects = normalizePdfRects(range, slotEl);
+          if (!rects.length) return null;
+          const topVal = rects.reduce((minY, r) => Math.min(minY, r.y), 1);
+          return {
+            kind: "pdf",
+            quote: quote,
+            label: "第 " + pageNum + " 页",
+            progress: Math.round((pageNum / Math.max(reader.total || 1, 1)) * 1000) / 10,
+            locator: {
+              type: "pdf",
+              page: pageNum,
+              top: Math.round(topVal * 10000) / 10000,
+              rects: rects,
+            },
+          };
+        }
+        return null;
+      }
+
+      function captureCurrentEpubSelection() {
+        if (!epubRenditionInstance || typeof epubRenditionInstance.getContents !== "function") return null;
+        const list = epubRenditionInstance.getContents() || [];
+        for (let i = 0; i < list.length; i++) {
+          const c = list[i];
+          if (!c || !c.window || !c.document) continue;
+          const sel = c.window.getSelection ? c.window.getSelection() : null;
+          if (!sel || sel.rangeCount === 0 || sel.isCollapsed) continue;
+          const quote = String(sel.toString() || "").replace(/\r\n?/g, "\n").trim();
+          if (!quote) continue;
+          const range = sel.getRangeAt(0);
+          let cfi = "";
+          try {
+            cfi = typeof c.cfiFromRange === "function" ? c.cfiFromRange(range) : "";
+          } catch (_e) {
+            cfi = "";
+          }
+          if (!cfi) continue;
+          return {
+            kind: "epub",
+            quote: quote,
+            label: buildCurrentBookmarkLabel(),
+            progress: Number(reader.progress || 0),
+            locator: {
+              type: "epub",
+              cfi: cfi,
+              href: reader.epubCurrentHref || "",
+            },
+          };
+        }
+        return null;
+      }
+
+      /* 全局选区监听：仅缓存选区并滑出顶部工具栏，绝不自动弹出标记/笔记气泡 */
+      function handleSelectionChangeNow(epubSnap) {
+        if (!canAnnotateCurrentBook.value || annoUi.editorOpen) return;
+        const activeTag = (document.activeElement && document.activeElement.tagName) || "";
+        if (activeTag === "INPUT" || activeTag === "TEXTAREA") return;
+        const snap = epubSnap !== undefined ? epubSnap : captureCurrentWindowSelection();
+        if (snap && snap.quote) {
+          pendingSelection.value = snap;
+          if (!reader.toolbarVisible) {
+            reader.toolbarVisible = true;
+          }
+        }
+      }
+
+      function onDocumentSelectionChange() {
+        if (!reader.open || reader.kind === "epub") return;
+        clearTimeout(selectionSyncTimer);
+        selectionSyncTimer = setTimeout(() => {
+          handleSelectionChangeNow(undefined);
+        }, 65);
+      }
+
+      function getEffectiveSelectionSnapshot() {
+        const live = captureCurrentWindowSelection();
+        if (live && live.quote) {
+          pendingSelection.value = live;
+          return live;
+        }
+        return pendingSelection.value;
+      }
+
+      /* 加载当前书籍的全部标记与笔记 */
+      async function loadBookAnnotations(book) {
+        if (!book || !book.rel_key) return;
+        const targetKey = book.rel_key;
+        try {
+          const url = "/api/annotations?path=" + encodeURIComponent(targetKey) + "&title=" + encodeURIComponent(book.title || "");
+          const res = await apiFetch(url, null, 8000);
+          if (res && Array.isArray(res.annotations) && reader.book && reader.book.rel_key === targetKey) {
+            reader.annotations = res.annotations;
+            refreshCurrentFormatAnnotations(true);
+          }
+        } catch (_e) { /* ignore */ }
+      }
+
+      /* 同步刷新当前格式正文上的高亮显示 */
+      function refreshCurrentFormatAnnotations(preserveScroll) {
+        if (!reader.open) return;
+        if (reader.kind === "md") {
+          rebuildMarkdownWithAnnotations(Boolean(preserveScroll));
+        } else if (reader.kind === "epub") {
+          syncEpubAnnotations();
+        } else if (reader.kind === "pdf" && !reader.pdfNativeMode) {
+          refreshPdfHighlightLayers();
+        }
+      }
+
+      async function saveAnnotationToServer(action, payload) {
+        if (!reader.book || !reader.book.rel_key) return null;
+        const reqBody = Object.assign({
+          action: action,
+          rel_key: reader.book.rel_key,
+          book_title: reader.title || reader.book.title || "",
+        }, payload || {});
+        const prevLen = (reader.annotations || []).length;
+        const res = await postJson("/api/annotations", reqBody, 12000);
+        if (res && Array.isArray(res.annotations)) {
+          reader.annotations = res.annotations;
+          refreshCurrentFormatAnnotations(true);
+          if (reader.book && reader.book.rel_key) {
+            const nextLen = res.annotations.length;
+            patchBookAnnotationCount(reader.book.rel_key, nextLen);
+            if (prevLen === 0 && nextLen > 0) serverCounts.noted_books += 1;
+            else if (prevLen > 0 && nextLen === 0) serverCounts.noted_books = Math.max(0, serverCounts.noted_books - 1);
+          }
+        }
+        return res;
+      }
+
+      /* 顶栏「标记」按钮点击：有选中文字则立刻按默认色高亮并展开颜色/复制操作条；无选中文字则展开/收起色盘 */
+      async function onHighlightBtnClick() {
+        if (!canAnnotateCurrentBook.value) return;
+        reader.aaOpen = false;
+        const snap = getEffectiveSelectionSnapshot();
+        if (snap && snap.quote && snap.locator) {
+          try {
+            const colorKey = prefs.highlightColor || "red";
+            const res = await saveAnnotationToServer("add", {
+              color: colorKey,
+              quote: snap.quote,
+              note: "",
+              label: snap.label || buildCurrentBookmarkLabel(),
+              locator: snap.locator,
+              progress: snap.progress !== undefined ? snap.progress : Number(reader.progress || 0),
+            });
+            clearAllWindowSelections();
+            if (res && res.annotation && res.annotation.id) {
+              annoUi.activeId = res.annotation.id;
+              annoUi.barOpen = true;
+            }
+            showToast("已标记（" + annotationColorLabel(colorKey) + "）", "success");
+          } catch (err) {
+            showToast("保存标记失败：" + err.message, "error");
+          }
+          return;
+        }
+        annoUi.barOpen = !annoUi.barOpen;
+      }
+
+      /* 顶栏「笔记」按钮点击：有选中文字则打开笔记编辑框（保存时自动标色+落盘）；若已聚焦标记则编辑该条 */
+      function onNoteBtnClick() {
+        if (!canAnnotateCurrentBook.value) return;
+        reader.aaOpen = false;
+        const snap = getEffectiveSelectionSnapshot();
+        if (snap && snap.quote && snap.locator) {
+          annoUi.barOpen = false;
+          annoUi.editingId = "";
+          annoUi.draftColor = prefs.highlightColor || "red";
+          annoUi.draftQuote = snap.quote;
+          annoUi.draftNote = "";
+          annoUi.initialNote = "";
+          annoUi.draftLocator = snap.locator;
+          annoUi.draftLabel = snap.label || buildCurrentBookmarkLabel();
+          annoUi.draftProgress = snap.progress !== undefined ? snap.progress : Number(reader.progress || 0);
+          annoUi.editorOpen = true;
+          nextTick(() => {
+            if (noteTextareaEl.value) noteTextareaEl.value.focus();
+          });
+          return;
+        }
+        if (activeAnnoObj.value) {
+          openNoteEditorForExisting(activeAnnoObj.value);
+          return;
+        }
+        showToast("请先选中一段文字，再点击「笔记」", "info");
+      }
+
+      function openNoteEditorFromBar() {
+        if (activeAnnoObj.value) {
+          openNoteEditorForExisting(activeAnnoObj.value);
+        } else {
+          onNoteBtnClick();
+        }
+      }
+
+      function openNoteEditorForExisting(item) {
+        if (!item) return;
+        annoUi.barOpen = false;
+        annoUi.activeId = item.id;
+        annoUi.editingId = item.id;
+        annoUi.draftColor = item.color || "red";
+        annoUi.draftQuote = item.quote || "";
+        annoUi.draftNote = item.note || "";
+        annoUi.initialNote = item.note || "";
+        annoUi.draftLocator = item.locator || null;
+        annoUi.draftLabel = item.label || "";
+        annoUi.draftProgress = Number(item.progress || 0);
+        annoUi.editorOpen = true;
+        nextTick(() => {
+          if (noteTextareaEl.value) noteTextareaEl.value.focus();
+        });
+      }
+
+      async function pickAnnotationColor(colorKey) {
+        prefs.highlightColor = colorKey;
+        if (activeAnnoObj.value) {
+          try {
+            await saveAnnotationToServer("update", {
+              id: activeAnnoObj.value.id,
+              color: colorKey,
+            });
+            showToast("已切换为" + annotationColorLabel(colorKey), "success");
+          } catch (err) {
+            showToast("修改颜色失败：" + err.message, "error");
+          }
+          return;
+        }
+        const snap = getEffectiveSelectionSnapshot();
+        if (snap && snap.quote && snap.locator) {
+          await onHighlightBtnClick();
+        } else {
+          showToast("默认标记颜色已设为" + annotationColorLabel(colorKey), "info");
+        }
+      }
+
+      async function saveNoteEditor() {
+        if (annoUi.saving) return;
+        annoUi.saving = true;
+        try {
+          prefs.highlightColor = annoUi.draftColor || "red";
+          if (annoUi.editingId) {
+            await saveAnnotationToServer("update", {
+              id: annoUi.editingId,
+              color: annoUi.draftColor || "red",
+              note: annoUi.draftNote || "",
+            });
+            showToast("笔记已更新（同步更新 .md）", "success");
+          } else {
+            const res = await saveAnnotationToServer("add", {
+              color: annoUi.draftColor || "red",
+              quote: annoUi.draftQuote || "",
+              note: annoUi.draftNote || "",
+              label: annoUi.draftLabel || buildCurrentBookmarkLabel(),
+              locator: annoUi.draftLocator || {},
+              progress: annoUi.draftProgress,
+            });
+            clearAllWindowSelections();
+            if (res && res.annotation && res.annotation.id) {
+              annoUi.activeId = res.annotation.id;
+            }
+            showToast("标记与笔记已保存（已生成 .md）", "success");
+          }
+          closeNoteEditor();
+        } catch (err) {
+          showToast("保存笔记失败：" + err.message, "error");
+        } finally {
+          annoUi.saving = false;
+        }
+      }
+
+      async function removeAnnotation(item) {
+        if (!item || !item.id) return;
+        try {
+          await saveAnnotationToServer("remove", { id: item.id });
+          if (annoUi.activeId === item.id) closeAnnoBar();
+          if (annoUi.editingId === item.id) closeNoteEditor();
+          showToast("已移除标记与笔记", "info");
+        } catch (err) {
+          showToast("删除失败：" + err.message, "error");
+        }
+      }
+
+      async function deleteActiveAnnotation() {
+        if (activeAnnoObj.value) {
+          await removeAnnotation(activeAnnoObj.value);
+        }
+      }
+
+      async function deleteEditingAnnotation() {
+        if (!annoUi.editingId) return;
+        const found = (reader.annotations || []).find((a) => a.id === annoUi.editingId);
+        if (found) await removeAnnotation(found);
+        else closeNoteEditor();
+      }
+
+      function copyActiveText() {
+        if (activeAnnoObj.value && activeAnnoObj.value.quote) {
+          copyTextToClipboard(activeAnnoObj.value.quote);
+          return;
+        }
+        const snap = getEffectiveSelectionSnapshot();
+        if (snap && snap.quote) {
+          copyTextToClipboard(snap.quote);
+          return;
+        }
+        showToast("当前没有可复制的选中文字", "info");
+      }
+
+      /* ---------------- TXT 段落级精确高亮渲染（响应式安全转义） ---------------- */
+      function renderAnnotatedParagraph(para, paraIdx) {
+        const text = String(para || "");
+        const len = text.length;
+        if (!len) return "";
+        const annos = reader.annotations || [];
+        const spans = [];
+        for (let i = 0; i < annos.length; i++) {
+          const a = annos[i];
+          const loc = a && a.locator ? a.locator : null;
+          if (!loc || loc.type !== "text") continue;
+          if (Number(loc.chapter) !== Number(reader.current)) continue;
+          const sp = Number(loc.startPara);
+          const ep = Number(loc.endPara);
+          if (Number.isNaN(sp) || Number.isNaN(ep)) continue;
+          if (paraIdx < sp || paraIdx > ep) continue;
+          const s = clamp(paraIdx === sp ? Number(loc.startOffset || 0) : 0, 0, len);
+          const e = clamp(paraIdx === ep ? Number(loc.endOffset || len) : len, 0, len);
+          if (s >= e) continue;
+          spans.push({
+            s: s,
+            e: e,
+            id: a.id,
+            color: a.color || "red",
+            hasNote: Boolean(String(a.note || "").trim()),
+            isTailPara: paraIdx === ep,
+            ts: Number(a.updated_at || a.created_at || 0),
+          });
+        }
+        if (!spans.length) return escapeHtml(text);
+
+        const cuts = new Set([0, len]);
+        spans.forEach((sp) => { cuts.add(sp.s); cuts.add(sp.e); });
+        const pts = Array.from(cuts).sort((a, b) => a - b);
+
+        let html = "";
+        for (let i = 0; i < pts.length - 1; i++) {
+          const segS = pts[i];
+          const segE = pts[i + 1];
+          if (segS >= segE) continue;
+          const segText = escapeHtml(text.slice(segS, segE));
+          let hit = null;
+          for (let j = 0; j < spans.length; j++) {
+            const sp = spans[j];
+            if (sp.s <= segS && sp.e >= segE) {
+              if (!hit || sp.ts >= hit.ts) hit = sp;
+            }
+          }
+          if (!hit) {
+            html += segText;
+          } else {
+            const tailClass = (hit.hasNote && hit.isTailPara && segE === hit.e) ? " rbook-hl-note-tail" : "";
+            html +=
+              '<mark class="rbook-hl rbook-hl-' + escapeHtml(hit.color) + tailClass +
+              '" data-anno-id="' + escapeHtml(hit.id) + '">' + segText + "</mark>";
+          }
+        }
+        return html;
+      }
+
+      /* ---------------- Markdown 非破坏性离屏 DOM 高亮包裹 ---------------- */
+      function rebuildMarkdownWithAnnotations(preservePos) {
+        if (reader.kind !== "md" || !reader.mdRawHtml) return;
+        const anchor = preservePos
+          ? ((isPagedDom() && pagedAnchor && Number.isInteger(pagedAnchor.block)) ? Object.assign({}, pagedAnchor) : captureAnchor())
+          : null;
+
+        const mdAnnos = (reader.annotations || []).filter((a) => a && a.locator && a.locator.type === "md");
+        if (!mdAnnos.length) {
+          reader.mdHtml = reader.mdRawHtml;
+        } else {
+          const doc = document.implementation.createHTMLDocument("");
+          const box = doc.createElement("div");
+          box.innerHTML = reader.mdRawHtml;
+
+          const walker = doc.createTreeWalker(box, NodeFilter.SHOW_TEXT, null);
+          const textNodes = [];
+          let fullText = "";
+          let curNode = walker.nextNode();
+          while (curNode) {
+            const val = curNode.nodeValue || "";
+            if (val.length > 0) {
+              textNodes.push({ node: curNode, start: fullText.length, end: fullText.length + val.length });
+              fullText += val;
+            }
+            curNode = walker.nextNode();
+          }
+
+          /* 计算每个标注的精确全局区间（偏移偏差时使用 quote 校准） */
+          const ranges = [];
+          mdAnnos.forEach((a) => {
+            let s = Number(a.locator.start);
+            let e = Number(a.locator.end);
+            const q = String(a.quote || "").trim();
+            if (Number.isNaN(s) || Number.isNaN(e) || s < 0 || e <= s || e > fullText.length) {
+              if (q) {
+                const idx = fullText.indexOf(q);
+                if (idx >= 0) { s = idx; e = idx + q.length; }
+              }
+            } else if (q && fullText.slice(s, e).replace(/\s+/g, "") !== q.replace(/\s+/g, "")) {
+              const near = fullText.indexOf(q, Math.max(0, s - 120));
+              if (near >= 0) { s = near; e = near + q.length; }
+            }
+            if (!Number.isNaN(s) && !Number.isNaN(e) && e > s && s >= 0 && e <= fullText.length) {
+              ranges.push({
+                s: s,
+                e: e,
+                id: a.id,
+                color: a.color || "red",
+                hasNote: Boolean(String(a.note || "").trim()),
+                ts: Number(a.updated_at || a.created_at || 0),
+              });
+            }
+          });
+
+          if (ranges.length > 0) {
+            textNodes.forEach((tn) => {
+              const overlapping = ranges.filter((r) => r.s < tn.end && r.e > tn.start);
+              if (!overlapping.length) return;
+              const val = tn.node.nodeValue || "";
+              const cuts = new Set([0, val.length]);
+              overlapping.forEach((r) => {
+                cuts.add(clamp(r.s - tn.start, 0, val.length));
+                cuts.add(clamp(r.e - tn.start, 0, val.length));
+              });
+              const pts = Array.from(cuts).sort((a, b) => a - b);
+              const frag = doc.createDocumentFragment();
+              for (let i = 0; i < pts.length - 1; i++) {
+                const ls = pts[i];
+                const le = pts[i + 1];
+                if (ls >= le) continue;
+                const gs = tn.start + ls;
+                const ge = tn.start + le;
+                let hit = null;
+                for (let j = 0; j < overlapping.length; j++) {
+                  const r = overlapping[j];
+                  if (r.s <= gs && r.e >= ge) {
+                    if (!hit || r.ts >= hit.ts) hit = r;
+                  }
+                }
+                const piece = val.slice(ls, le);
+                if (!hit) {
+                  frag.appendChild(doc.createTextNode(piece));
+                } else {
+                  const mark = doc.createElement("mark");
+                  const isTail = hit.hasNote && ge === hit.e;
+                  mark.className = "rbook-hl rbook-hl-" + hit.color + (isTail ? " rbook-hl-note-tail" : "");
+                  mark.setAttribute("data-anno-id", hit.id);
+                  mark.textContent = piece;
+                  frag.appendChild(mark);
+                }
+              }
+              if (tn.node.parentNode) tn.node.parentNode.replaceChild(frag, tn.node);
+            });
+          }
+          reader.mdHtml = box.innerHTML;
+        }
+
+        if (preservePos && anchor && anchor.block !== undefined) {
+          nextTick(() => {
+            scrollToAnchor(anchor.block, anchor.blockOffset);
+            updateReaderProgress();
+          });
+        }
+      }
+
+      /* ---------------- EPUB 高亮同步与 iframe 内部选字/翻页交互 ---------------- */
+      function epubSvgStylesForColor(colorKey) {
+        const dark = readerThemeObj.value && readerThemeObj.value.dark;
+        const map = dark
+          ? {
+              red: { fill: "#ff6982", "fill-opacity": "0.34" },
+              yellow: { fill: "#ffd232", "fill-opacity": "0.28" },
+              green: { fill: "#62d478", "fill-opacity": "0.28" },
+              blue: { fill: "#5ac4fa", "fill-opacity": "0.30" },
+              purple: { fill: "#c482f8", "fill-opacity": "0.30" },
+              underline: { stroke: "#ff6961", "stroke-width": "2.2", "stroke-opacity": "0.95", fill: "none" },
+            }
+          : {
+              red: { fill: "#ff6682", "fill-opacity": "0.36" },
+              yellow: { fill: "#ffd60a", "fill-opacity": "0.42" },
+              green: { fill: "#69db7c", "fill-opacity": "0.38" },
+              blue: { fill: "#5ac8fa", "fill-opacity": "0.36" },
+              purple: { fill: "#bf7af0", "fill-opacity": "0.32" },
+              underline: { stroke: "#ff3b30", "stroke-width": "2.2", "stroke-opacity": "0.92", fill: "none" },
+            };
+        return map[colorKey] || map.red;
+      }
+
+      function clearEpubRenderedAnnotations() {
+        if (!epubRenditionInstance || !epubRenditionInstance.annotations) {
+          epubRenderedAnnos.clear();
+          return;
+        }
+        epubRenderedAnnos.forEach((meta) => {
+          try {
+            epubRenditionInstance.annotations.remove(meta.cfi, meta.type);
+          } catch (_e) { /* ignore */ }
+        });
+        epubRenderedAnnos.clear();
+      }
+
+      function findEpubAnnotationAtViewportPoint(vx, vy) {
+        if (!epubRenditionInstance || typeof epubRenditionInstance.views !== "function") return "";
+        try {
+          const views = epubRenditionInstance.views() || [];
+          for (let i = 0; i < views.length; i++) {
+            const v = views[i];
+            const svg = v && v.pane ? v.pane.element : null;
+            if (!svg) continue;
+            const groups = svg.querySelectorAll("g[data-id]");
+            for (let g = groups.length - 1; g >= 0; g--) {
+              const aid = groups[g].getAttribute("data-id") || "";
+              if (!aid) continue;
+              const rects = groups[g].querySelectorAll("rect");
+              for (let r = 0; r < rects.length; r++) {
+                const b = rects[r].getBoundingClientRect();
+                if (vx >= b.left - 4 && vx <= b.right + 4 && vy >= b.top - 4 && vy <= b.bottom + 4) {
+                  return aid;
+                }
+              }
+            }
+          }
+        } catch (_e) { /* ignore */ }
+        return "";
+      }
+
+      function resolveEpubRelativeHref(baseHref, relHref) {
+        const raw = String(relHref || "").trim();
+        if (!raw) return "";
+        if (raw.startsWith("#")) {
+          return String(baseHref || "").split("#")[0] + raw;
+        }
+        const parts = String(baseHref || "").split("#")[0].split("/");
+        parts.pop();
+        const relParts = raw.split("#");
+        const pathSegs = relParts[0].split("/");
+        for (let i = 0; i < pathSegs.length; i++) {
+          const s = pathSegs[i];
+          if (!s || s === ".") continue;
+          if (s === "..") parts.pop();
+          else parts.push(s);
+        }
+        return parts.join("/") + (relParts.length > 1 ? "#" + relParts.slice(1).join("#") : "");
+      }
+
+      function findEpubContentAtViewportPoint(vx, vy) {
+        if (!epubRenditionInstance || typeof epubRenditionInstance.getContents !== "function") return null;
+        const list = epubRenditionInstance.getContents() || [];
+        for (let i = 0; i < list.length; i++) {
+          const c = list[i];
+          if (!c || !c.window || !c.document) continue;
+          const frameEl = c.window.frameElement;
+          if (!frameEl) continue;
+          const r = frameEl.getBoundingClientRect();
+          if (vx >= r.left && vx <= r.right && vy >= r.top && vy <= r.bottom) {
+            return { contents: c, doc: c.document, win: c.window, ix: vx - r.left, iy: vy - r.top };
+          }
+        }
+        return null;
+      }
+
+      function findEpubLinkAtViewportPoint(vx, vy) {
+        const hit = findEpubContentAtViewportPoint(vx, vy);
+        if (!hit) return null;
+        try {
+          const el = hit.doc.elementFromPoint(hit.ix, hit.iy);
+          const a = el && el.closest ? el.closest("a[href]") : null;
+          if (!a) return null;
+          const rawHref = (a.getAttribute("href") || "").trim();
+          if (!rawHref) return null;
+          if (/^(https?:|mailto:)/i.test(rawHref)) {
+            return { external: true, href: rawHref };
+          }
+          const baseHref = (hit.contents.section && hit.contents.section.href) || reader.epubCurrentHref || "";
+          return { external: false, href: resolveEpubRelativeHref(baseHref, rawHref) };
+        } catch (_e) {
+          return null;
+        }
+      }
+
+      function tryStartEpubSelectionAtPoint(vx, vy) {
+        if (epubIsFixedLayout || annoUi.editorOpen) return false;
+        const hit = findEpubContentAtViewportPoint(vx, vy);
+        if (!hit || typeof hit.doc.caretRangeFromPoint !== "function") return false;
+        try {
+          const probes = [
+            [hit.ix, hit.iy],
+            [hit.ix - 10, hit.iy],
+            [hit.ix + 10, hit.iy],
+            [hit.ix, hit.iy - 8],
+            [hit.ix, hit.iy + 8],
+          ];
+          let range = null;
+          for (let i = 0; i < probes.length; i++) {
+            const cand = hit.doc.caretRangeFromPoint(probes[i][0], probes[i][1]);
+            if (cand && cand.startContainer && cand.startContainer.nodeType === 3 && (cand.startContainer.nodeValue || "").trim().length > 0) {
+              range = cand;
+              break;
+            }
+          }
+          if (!range) return false;
+          const node = range.startContainer;
+          const text = node.nodeValue || "";
+          const len = text.length;
+          if (!len) return false;
+          const off = clamp(range.startOffset, 0, len);
+          let s = off;
+          let e = off;
+          if (/[A-Za-z0-9_-]/.test(text.charAt(Math.min(off, len - 1)))) {
+            while (s > 0 && /[A-Za-z0-9_-]/.test(text.charAt(s - 1))) s--;
+            while (e < len && /[A-Za-z0-9_-]/.test(text.charAt(e))) e++;
+          } else {
+            s = Math.max(0, off - 1);
+            e = Math.min(len, off + 2);
+            if (s === e && s > 0) s--;
+            if (s === e && e < len) e++;
+          }
+          if (s >= e || !text.slice(s, e).trim()) return false;
+          const selRange = hit.doc.createRange();
+          selRange.setStart(node, s);
+          selRange.setEnd(node, e);
+          const sel = hit.win.getSelection ? hit.win.getSelection() : null;
+          if (!sel) return false;
+          sel.removeAllRanges();
+          sel.addRange(selRange);
+          reader.epubSelecting = true;
+          const snap = captureCurrentEpubSelection();
+          if (snap && snap.quote) {
+            handleSelectionChangeNow(snap);
+          }
+          return true;
+        } catch (_e) {
+          return false;
+        }
+      }
+
+      function handleEpubViewportTap(vx, vy) {
+        if (!reader.open || reader.kind !== "epub" || reader.loading || reader.error) return;
+        if (reader.aaOpen) { reader.aaOpen = false; return; }
+        if (annoUi.barOpen) { closeAnnoBar(); return; }
+        if (reader.tocOpen) { reader.tocOpen = false; return; }
+
+        const hitAid = !epubIsFixedLayout ? findEpubAnnotationAtViewportPoint(vx, vy) : "";
+        if (hitAid) {
+          openExistingAnnotationBar(hitAid);
+          return;
+        }
+
+        if (!epubIsFixedLayout) {
+          const linkHit = findEpubLinkAtViewportPoint(vx, vy);
+          if (linkHit && linkHit.href) {
+            if (linkHit.external) {
+              window.open(linkHit.href, "_blank", "noopener,noreferrer");
+            } else {
+              goEpubHref(linkHit.href);
+            }
+            return;
+          }
+        }
+
+        pendingSelection.value = null;
+        const viewW = window.innerWidth || document.documentElement.clientWidth || 1;
+        const ratio = vx / Math.max(1, viewW);
+        if (ratio < 0.30) {
+          if (reader.toolbarVisible) reader.toolbarVisible = false;
+          epubPrevPage();
+        } else if (ratio > 0.70) {
+          if (reader.toolbarVisible) reader.toolbarVisible = false;
+          epubNextPage();
+        } else {
+          reader.toolbarVisible = !reader.toolbarVisible;
+        }
+      }
+
+      let epubOverlaySwipe = null;
+
+      function clearEpubOverlayLongPress() {
+        if (epubOverlaySwipe && epubOverlaySwipe.lpTimer) {
+          clearTimeout(epubOverlaySwipe.lpTimer);
+          epubOverlaySwipe.lpTimer = null;
+        }
+      }
+
+      function onEpubOverlayTouchStart(e) {
+        clearEpubOverlayLongPress();
+        epubOverlaySwipe = null;
+        if (!reader.open || reader.kind !== "epub" || reader.loading || reader.error) return;
+        if (!e.touches || e.touches.length !== 1) return;
+        const p = e.touches[0];
+        const state = {
+          x: p.clientX,
+          y: p.clientY,
+          dx: 0,
+          dir: "",
+          moved: false,
+          longPressFired: false,
+          lpTimer: null,
+          t: Date.now(),
+        };
+        if (!epubIsFixedLayout && !reader.aaOpen && !annoUi.barOpen && !reader.tocOpen) {
+          state.lpTimer = setTimeout(() => {
+            if (epubOverlaySwipe !== state || state.moved) return;
+            if (tryStartEpubSelectionAtPoint(state.x, state.y)) {
+              state.longPressFired = true;
+              suppressTapUntil = Date.now() + 500;
+            }
+          }, 380);
+        }
+        epubOverlaySwipe = state;
+      }
+
+      function onEpubOverlayTouchMove(e) {
+        const s = epubOverlaySwipe;
+        if (!s || !e.touches || e.touches.length !== 1) return;
+        const p = e.touches[0];
+        const dx = p.clientX - s.x;
+        const dy = p.clientY - s.y;
+        if (!s.moved && (Math.abs(dx) > 8 || Math.abs(dy) > 8)) {
+          s.moved = true;
+          clearEpubOverlayLongPress();
+        }
+        if (s.longPressFired) return;
+        if (!s.dir) {
+          if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+          s.dir = Math.abs(dx) > Math.abs(dy) * 1.15 ? "h" : "v";
+        }
+        if (s.dir !== "h") return;
+        if (e.cancelable) e.preventDefault();
+        s.dx = dx;
+        setEpubMountTransform(dx * 0.85, 1, 0);
+      }
+
+      function onEpubOverlayTouchEnd(e) {
+        const s = epubOverlaySwipe;
+        clearEpubOverlayLongPress();
+        epubOverlaySwipe = null;
+        if (!s || !e.changedTouches || !e.changedTouches.length) return;
+        if (s.longPressFired) return;
+        const p = e.changedTouches[0];
+        const dx = p.clientX - s.x;
+        const dy = p.clientY - s.y;
+        const dt = Math.max(1, Date.now() - s.t);
+        if (!s.moved && Math.hypot(dx, dy) < 12 && dt < 420) {
+          suppressTapUntil = Date.now() + 500;
+          handleEpubViewportTap(p.clientX, p.clientY);
+          return;
+        }
+        if (s.dir !== "h" || Math.abs(dx) <= Math.abs(dy) * 1.15) {
+          setEpubMountTransform(0, 1, 180);
+          return;
+        }
+        if (Math.abs(dx) > 40 || (Math.abs(dx) > 15 && Math.abs(dx) / dt > 0.28)) {
+          suppressTapUntil = Date.now() + 500;
+          if (reader.aaOpen) reader.aaOpen = false;
+          if (annoUi.barOpen) closeAnnoBar();
+          if (reader.toolbarVisible) reader.toolbarVisible = false;
+          animateEpubTurn(dx < 0 ? "next" : "prev", dx);
+        } else {
+          setEpubMountTransform(0, 1, 180);
+        }
+      }
+
+      function onEpubOverlayTouchCancel() {
+        clearEpubOverlayLongPress();
+        epubOverlaySwipe = null;
+        setEpubMountTransform(0, 1, 180);
+      }
+
+      function onEpubOverlayClick(e) {
+        if (Date.now() < suppressTapUntil) return;
+        if (!reader.open || reader.kind !== "epub" || reader.loading || reader.error || !e) return;
+        handleEpubViewportTap(e.clientX, e.clientY);
+      }
+
+      watch(epubOverlayEl, (el, _prev, onCleanup) => {
+        if (!el) return;
+        const onMove = (ev) => {
+          ev.stopPropagation();
+          onEpubOverlayTouchMove(ev);
+        };
+        const onWheel = (ev) => {
+          ev.stopPropagation();
+          handleEpubWheel(ev);
+        };
+        el.addEventListener("touchmove", onMove, { passive: false });
+        el.addEventListener("wheel", onWheel, { passive: false });
+        onCleanup(() => {
+          el.removeEventListener("touchmove", onMove);
+          el.removeEventListener("wheel", onWheel);
+        });
+      }, { immediate: true });
+
+      function handleEpubWheel(e) {
+        if (!reader.open || reader.kind !== "epub" || reader.loading || reader.error) return;
+        if (reader.tocOpen || reader.aaOpen || annoUi.editorOpen) return;
+        if (e.ctrlKey || e.metaKey) return;
+        let dx = Number(e.deltaX || 0);
+        let dy = Number(e.deltaY || 0);
+        if (e.deltaMode === 1) { dx *= 32; dy *= 32; }
+        else if (e.deltaMode === 2) { dx *= 400; dy *= 400; }
+        const mag = Math.abs(dx) > Math.abs(dy) ? dx : dy;
+        if (e.cancelable) e.preventDefault();
+        if (Math.abs(mag) < 24) return;
+        const now = Date.now();
+        if (now < epubWheelCooldownUntil) return;
+        epubWheelCooldownUntil = now + 340;
+        if (reader.toolbarVisible) reader.toolbarVisible = false;
+        if (mag > 0) epubNextPage();
+        else epubPrevPage();
+      }
+
+      function syncEpubAnnotations() {
+        if (!epubRenditionInstance || !epubRenditionInstance.annotations || reader.kind !== "epub") return;
+        clearEpubRenderedAnnotations();
+        const annos = reader.annotations || [];
+        for (let i = 0; i < annos.length; i++) {
+          const a = annos[i];
+          const loc = a && a.locator ? a.locator : null;
+          if (!loc || loc.type !== "epub" || !loc.cfi) continue;
+          const colorKey = a.color || "red";
+          const isUnderline = colorKey === "underline";
+          const annoType = isUnderline ? "underline" : "highlight";
+          const styles = epubSvgStylesForColor(colorKey);
+          const annoId = a.id;
+          try {
+            const onClickHl = (ev) => {
+              /* 禁止 touchstart 触发（避免手指滑屏经过高亮区域时误弹出操作条） */
+              if (ev && ev.type === "touchstart") return;
+              suppressTapUntil = Date.now() + 360;
+              openExistingAnnotationBar(annoId);
+            };
+            if (isUnderline && typeof epubRenditionInstance.annotations.underline === "function") {
+              epubRenditionInstance.annotations.underline(loc.cfi, { id: annoId }, onClickHl, "rbook-epub-ul", styles);
+            } else {
+              epubRenditionInstance.annotations.highlight(loc.cfi, { id: annoId }, onClickHl, "rbook-epub-hl", styles);
+            }
+            epubRenderedAnnos.set(annoId, { cfi: loc.cfi, type: annoType });
+          } catch (_e) { /* 章节未挂载或 CFI 失效时静默跳过 */ }
+        }
+      }
+
+      /* 绑定 EPUB 章节 iframe 内部的轻触三区翻页、左右滑屏翻页、滚轮翻页与选字监听 */
+      function bindEpubContentInteractions(contents) {
+        if (!contents || !contents.document || !contents.window) return;
+        const doc = contents.document;
+        const win = contents.window;
+        if (doc.__rbookBound) return;
+        doc.__rbookBound = true;
+
+        let innerSwipe = null;
+        let innerSelTimer = null;
+        let mouseDownPt = null;
+
+        const hasSelection = () => {
+          const sel = win.getSelection ? win.getSelection() : null;
+          return Boolean(sel && !sel.isCollapsed && String(sel.toString() || "").trim().length > 0);
+        };
+
+        const toOuterPoint = (pt) => {
+          const frameEl = win.frameElement;
+          const r = frameEl ? frameEl.getBoundingClientRect() : { left: 0, top: 0 };
+          return { x: r.left + pt.clientX, y: r.top + pt.clientY };
+        };
+
+        doc.addEventListener("selectionchange", () => {
+          if (epubIsFixedLayout || annoUi.editorOpen) return;
+          clearTimeout(innerSelTimer);
+          clearTimeout(epubOverlayClearSelTimer);
+          innerSelTimer = setTimeout(() => {
+            const snap = captureCurrentEpubSelection();
+            if (snap && snap.quote) {
+              handleSelectionChangeNow(snap);
+            } else if (reader.epubSelecting) {
+              epubOverlayClearSelTimer = setTimeout(() => {
+                const live = captureCurrentEpubSelection();
+                if (!live || !live.quote) {
+                  reader.epubSelecting = false;
+                }
+              }, 140);
+            }
+          }, 70);
+        });
+
+        doc.addEventListener("mousedown", (e) => {
+          mouseDownPt = e.button === 0 ? toOuterPoint(e) : null;
+        }, { passive: true });
+
+        doc.addEventListener("click", (e) => {
+          const down = mouseDownPt;
+          mouseDownPt = null;
+          if (Date.now() < suppressTapUntil) return;
+          if (!reader.open || reader.kind !== "epub" || reader.loading || reader.error) return;
+          const target = e.target;
+          if (target && target.closest && target.closest("a[href], button, input, textarea, select")) return;
+          if (hasSelection()) return;
+          const pt = toOuterPoint(e);
+          if (down && Math.hypot(pt.x - down.x, pt.y - down.y) > 8) return;
+          handleEpubViewportTap(pt.x, pt.y);
+        });
+
+        doc.addEventListener("wheel", handleEpubWheel, { passive: false });
+
+        doc.addEventListener("touchstart", (e) => {
+          innerSwipe = null;
+          if (!e.touches || e.touches.length !== 1 || reader.loading) return;
+          const target = e.target;
+          if (target && target.closest && target.closest("a[href], button, input, textarea, select")) return;
+          const pt = toOuterPoint(e.touches[0]);
+          innerSwipe = {
+            x: pt.x,
+            y: pt.y,
+            dx: 0,
+            dir: "",
+            moved: false,
+            t: Date.now(),
+            hadSelAtStart: hasSelection(),
+          };
+        }, { passive: true });
+
+        doc.addEventListener("touchmove", (e) => {
+          if (!innerSwipe || !e.touches || e.touches.length !== 1) return;
+          if (innerSwipe.hadSelAtStart || hasSelection()) {
+            innerSwipe = null;
+            setEpubMountTransform(0, 1, 140);
+            return;
+          }
+          const pt = toOuterPoint(e.touches[0]);
+          const dx = pt.x - innerSwipe.x;
+          const dy = pt.y - innerSwipe.y;
+          if (Math.abs(dx) > 8 || Math.abs(dy) > 8) {
+            innerSwipe.moved = true;
+          }
+          if (!innerSwipe.dir) {
+            if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+            innerSwipe.dir = Math.abs(dx) > Math.abs(dy) * 1.15 ? "h" : "v";
+          }
+          if (innerSwipe.dir !== "h") return;
+          /* 拦截 Safari / Edge 横向边缘返回与橡皮筋滚动，确保流畅跟手翻页 */
+          if (e.cancelable) e.preventDefault();
+          innerSwipe.dx = dx;
+          setEpubMountTransform(dx * 0.85, 1, 0);
+        }, { passive: false });
+
+        doc.addEventListener("touchend", (e) => {
+          const s = innerSwipe;
+          innerSwipe = null;
+          if (!s || !e.changedTouches || !e.changedTouches.length) return;
+          const pt = toOuterPoint(e.changedTouches[0]);
+          const dx = pt.x - s.x;
+          const dy = pt.y - s.y;
+          const dt = Math.max(1, Date.now() - s.t);
+
+          if (s.hadSelAtStart || hasSelection()) {
+            setEpubMountTransform(0, 1, 140);
+            return;
+          }
+
+          /* 轻触翻页（iOS / iPadOS WebKit 对 iframe 内普通文本常不派发 click，由 touchend 精准接管） */
+          if (!s.moved && Math.hypot(dx, dy) < 10 && dt < 450) {
+            suppressTapUntil = Date.now() + 480;
+            handleEpubViewportTap(pt.x, pt.y);
+            return;
+          }
+
+          if (s.dir !== "h" || Math.abs(dx) <= Math.abs(dy) * 1.15) {
+            setEpubMountTransform(0, 1, 180);
+            return;
+          }
+          if (Math.abs(dx) > 42 || (Math.abs(dx) > 16 && Math.abs(dx) / dt > 0.30)) {
+            suppressTapUntil = Date.now() + 480;
+            if (reader.aaOpen) reader.aaOpen = false;
+            if (annoUi.barOpen) closeAnnoBar();
+            if (reader.toolbarVisible) reader.toolbarVisible = false;
+            animateEpubTurn(dx < 0 ? "next" : "prev", dx);
+          } else {
+            setEpubMountTransform(0, 1, 180);
+          }
+        });
+
+        doc.addEventListener("touchcancel", () => {
+          innerSwipe = null;
+          setEpubMountTransform(0, 1, 180);
+        });
+      }
+
+      /* ---------------- PDF 高亮层与透明文本层 (TextLayer) ---------------- */
+      function renderPdfHighlightLayer(pageNum, hlLayerEl) {
+        if (!hlLayerEl) return;
+        hlLayerEl.innerHTML = "";
+        if (!pageNum || pageNum < 1) return;
+        const annos = (reader.annotations || []).filter(
+          (a) => a && a.locator && a.locator.type === "pdf" && Number(a.locator.page) === Number(pageNum)
+        );
+        annos.forEach((a) => {
+          const rects = Array.isArray(a.locator.rects) ? a.locator.rects : [];
+          const color = a.color || "red";
+          const hasNote = Boolean(String(a.note || "").trim());
+          rects.forEach((r, idx) => {
+            const div = document.createElement("div");
+            div.className = "pdf-hl-rect pdf-hl-" + color;
+            div.setAttribute("data-anno-id", a.id);
+            div.style.left = (Number(r.x || 0) * 100) + "%";
+            div.style.top = (Number(r.y || 0) * 100) + "%";
+            div.style.width = (Number(r.w || 0) * 100) + "%";
+            div.style.height = (Number(r.h || 0) * 100) + "%";
+            if (hasNote && idx === rects.length - 1) {
+              const badge = document.createElement("span");
+              badge.className = "pdf-hl-note-badge";
+              badge.textContent = "📝";
+              badge.title = "点击查看/编辑笔记";
+              badge.setAttribute("data-anno-id", a.id);
+              div.appendChild(badge);
+            }
+            hlLayerEl.appendChild(div);
+          });
+        });
+      }
+
+      function refreshPdfHighlightLayers() {
+        renderPdfHighlightLayer(reader.current || 0, document.getElementById("pdf-hl-layer-1"));
+        renderPdfHighlightLayer(
+          (isTwoPageMode.value && reader.pdfRightPage > 0) ? reader.pdfRightPage : 0,
+          document.getElementById("pdf-hl-layer-2")
+        );
+      }
+
+      /* 检测点击坐标是否落在 PDF 高亮矩形上（因 TextLayer 位于 z-index 3 上方） */
+      function findPdfAnnotationAtPoint(clientX, clientY) {
+        const layers = [document.getElementById("pdf-hl-layer-1"), document.getElementById("pdf-hl-layer-2")];
+        for (let i = 0; i < layers.length; i++) {
+          const layer = layers[i];
+          if (!layer) continue;
+          const rects = layer.querySelectorAll(".pdf-hl-rect");
+          for (let j = rects.length - 1; j >= 0; j--) {
+            const r = rects[j].getBoundingClientRect();
+            if (clientX >= r.left - 3 && clientX <= r.right + 3 && clientY >= r.top - 3 && clientY <= r.bottom + 3) {
+              return rects[j].getAttribute("data-anno-id") || "";
+            }
+          }
+        }
+        return "";
+      }
+
+      async function renderPdfTextLayerForSlot(page, viewport, pageNum, slotNum, renderSeq) {
+        const textLayerEl = document.getElementById("pdf-text-layer-" + slotNum);
+        const hlLayerEl = document.getElementById("pdf-hl-layer-" + slotNum);
+        if (hlLayerEl) {
+          hlLayerEl.style.width = Math.round(viewport.width) + "px";
+          hlLayerEl.style.height = Math.round(viewport.height) + "px";
+          renderPdfHighlightLayer(pageNum, hlLayerEl);
+        }
+        if (!textLayerEl || !window.pdfjsLib || typeof window.pdfjsLib.renderTextLayer !== "function") return;
+        textLayerEl.innerHTML = "";
+        textLayerEl.style.width = Math.round(viewport.width) + "px";
+        textLayerEl.style.height = Math.round(viewport.height) + "px";
+        textLayerEl.style.setProperty("--scale-factor", String(viewport.scale));
+        textLayerEl.setAttribute("data-pdf-page", String(pageNum));
+
+        try {
+          const textContent = await page.getTextContent();
+          if (renderSeq !== pdfRenderSeq || !reader.open || reader.kind !== "pdf") return;
+          const task = window.pdfjsLib.renderTextLayer({
+            textContentSource: textContent,
+            container: textLayerEl,
+            viewport: viewport,
+            textDivs: [],
+          });
+          if (task) {
+            pdfTextLayerTasks.push(task);
+            if (task.promise) await task.promise;
+          }
+        } catch (_e) { /* 取消或扫描页无文字时静默跳过 */ }
+      }
+
+      /* ---------------- 从左侧抽屉「笔记」标签页跳转回原文 ---------------- */
+      function flashMarkById(annoId) {
+        const el = readerScrollEl.value ? readerScrollEl.value.querySelector('mark[data-anno-id="' + CSS.escape(annoId) + '"]') : null;
+        if (!el) return;
+        el.classList.add("rbook-hl-flash");
+        setTimeout(() => { el.classList.remove("rbook-hl-flash"); }, 1400);
+      }
+
+      async function jumpToAnnotation(item) {
+        if (!item || !reader.open) return;
+        if (window.innerWidth <= 820) reader.tocOpen = false;
+        const loc = item.locator || {};
+        isRestoringProgress = true;
+        try {
+          if (reader.kind === "pdf") {
+            const targetPage = clamp(Number(loc.page) || 1, 1, reader.total || 1);
+            await renderPdfPage(targetPage);
+          } else if (reader.kind === "epub") {
+            if (epubRenditionInstance && (loc.cfi || loc.href)) {
+              await epubRenditionInstance.display(loc.cfi || loc.href);
+            }
+          } else if (reader.kind === "md") {
+            await nextTick();
+            const markEl = readerScrollEl.value ? readerScrollEl.value.querySelector('mark[data-anno-id="' + CSS.escape(item.id) + '"]') : null;
+            if (markEl) {
+              if (isPagedDom()) {
+                setPage(pageOfNode(markEl), true);
+                afterPageTurn();
+              } else {
+                markEl.scrollIntoView({ behavior: "smooth", block: "center" });
+              }
+              flashMarkById(item.id);
+            } else {
+              restorePosition(loc);
+              updateReaderProgress();
+            }
+          } else {
+            const ch = Number.isInteger(loc.chapter) ? loc.chapter : Number(loc.chapter || 0);
+            if (ch !== reader.current) {
+              await loadChapter(ch, loc, true);
+            }
+            await nextTick();
+            const markEl = readerScrollEl.value ? readerScrollEl.value.querySelector('mark[data-anno-id="' + CSS.escape(item.id) + '"]') : null;
+            if (markEl) {
+              if (isPagedDom()) {
+                setPage(pageOfNode(markEl), true);
+                afterPageTurn();
+              } else {
+                markEl.scrollIntoView({ behavior: "smooth", block: "center" });
+              }
+              flashMarkById(item.id);
+            } else {
+              restorePosition(loc);
+              updateReaderProgress();
+            }
+          }
+          openExistingAnnotationBar(item.id);
+          triggerResumeBanner("已定位至标记：" + (item.label || "笔记"));
+        } finally {
+          isRestoringProgress = false;
+          scheduleSave();
+        }
+      }
+
+      /* ==================================================================
          Apple Books Zen Reader：全格式阅读内核 (TXT / UMD / MD / EPUB / PDF)
          ================================================================== */
+      /* 实际生效的阅读主题：主页处于「墨」模式且阅读主题为浅色时，临时切换为「烛影」防止整屏白闪（不改写已保存偏好） */
+      const readerThemeKey = computed(() => {
+        if (themeMode.value === "oled" && !reader.themePicked && (prefs.theme === "original" || prefs.theme === "paper")) {
+          return "bold";
+        }
+        return prefs.theme;
+      });
+      const readerThemeObj = computed(() => READER_THEMES.find((t) => t.key === readerThemeKey.value) || READER_THEMES[0]);
+
+      function pickReaderTheme(key) {
+        reader.themePicked = true;
+        prefs.theme = key;
+      }
+
       const readerStyle = computed(() => ({
         "--reader-font-size": prefs.fontSize + "px",
         "--reader-line-height": String(prefs.lineHeight),
         "--reader-width": READER_WIDTHS[prefs.width] || READER_WIDTHS.medium,
       }));
 
-      const readerParagraphs = computed(() => {
-        return (reader.content || "")
-          .split("\n")
-          .map((line) => line.replace(/^[\s\u3000]+|[\s\u3000]+$/g, ""))
-          .filter((line) => line.length > 0);
-      });
+      /* 智能重排被固定列宽硬折行切断的段落（解决双页窄栏下长短交错的多余换行，同时保留古诗/结构化文本原貌） */
+      function splitSmartParagraphs(rawContent) {
+        const lines = (rawContent || "").replace(/\r\n?/g, "\n").split("\n");
+        let nonEmpty = 0;
+        let hardBreaks = 0;
+        let indentStarts = 0;
+        for (let i = 0; i < lines.length; i++) {
+          const t = lines[i].replace(/^[\s\u00a0\u3000]+|[\s\u00a0\u3000]+$/g, "");
+          if (!t) continue;
+          nonEmpty++;
+          if (/^[\s\u00a0\u3000]*[\u00a0\u3000]{2,}/.test(lines[i]) || /^ {4,}\S/.test(lines[i])) indentStarts++;
+          if (t.length >= 24 && !/[。！？…”」』：:!?.]$/.test(t)) {
+            const nextRaw = i + 1 < lines.length ? lines[i + 1] : "";
+            const nextTrim = nextRaw.replace(/^[\s\u00a0\u3000]+|[\s\u00a0\u3000]+$/g, "");
+            if (nextTrim && !/^[\s\u00a0\u3000]*[\u00a0\u3000]{2,}/.test(nextRaw) && !/^ {4,}\S/.test(nextRaw)) {
+              hardBreaks++;
+            }
+          }
+        }
+
+        const shouldReflow = hardBreaks >= 3 && (indentStarts >= 2 || hardBreaks / Math.max(1, nonEmpty) >= 0.15);
+        if (!shouldReflow) {
+          return lines
+            .map((line) => line.replace(/^[\s\u00a0\u3000]+|[\s\u00a0\u3000]+$/g, ""))
+            .filter((line) => line.length > 0);
+        }
+
+        const paras = [];
+        let buf = "";
+        let prevEndedPara = false;
+        for (let i = 0; i < lines.length; i++) {
+          const raw = lines[i];
+          const hasIndent = /^[\s\u00a0\u3000]*[\u00a0\u3000]{2,}/.test(raw) || /^ {4,}\S/.test(raw);
+          const t = raw.replace(/^[\s\u00a0\u3000]+|[\s\u00a0\u3000]+$/g, "");
+          if (!t) {
+            if (buf) { paras.push(buf); buf = ""; }
+            prevEndedPara = true;
+            continue;
+          }
+          const isShortHeading = t.length <= 20 && !/[，、；,;]$/.test(t) && (!hasIndent || /^ {8,}\S/.test(raw));
+          if (!buf || prevEndedPara || hasIndent || isShortHeading) {
+            if (buf) paras.push(buf);
+            buf = t;
+            prevEndedPara = isShortHeading;
+          } else {
+            const prevChar = buf.slice(-1);
+            const nextChar = t.charAt(0);
+            const needSpace = /[A-Za-z0-9]/.test(prevChar) && /[A-Za-z0-9]/.test(nextChar);
+            buf += (needSpace ? " " : "") + t;
+            if (indentStarts < 2 && t.length < 24 && /[。！？…”」』：:!?.]$/.test(t)) {
+              paras.push(buf);
+              buf = "";
+              prevEndedPara = true;
+            } else {
+              prevEndedPara = false;
+            }
+          }
+        }
+        if (buf) paras.push(buf);
+        return paras;
+      }
+
+      const readerParagraphs = computed(() => splitSmartParagraphs(reader.content || ""));
 
       const filteredChapters = computed(() => {
         const q = reader.tocQuery.trim().toLowerCase();
@@ -1087,7 +2046,19 @@
 
       const isPdfNightInverted = computed(() => {
         if (reader.pdfInvertManual !== null) return reader.pdfInvertManual;
-        return prefs.theme === "quiet" || prefs.theme === "bold";
+        return readerThemeObj.value.dark;
+      });
+
+      const viewportWidth = ref(typeof window !== "undefined" ? window.innerWidth : 1200);
+      const epubCanSpread = computed(() => viewportWidth.value >= 860);
+
+      /* 统一双页模式判定（EPUB / TXT / MD / UMD / AZW / PDF 画布通用，CHM 原版网页与窄屏手机除外） */
+      const isTwoPageMode = computed(() => {
+        if (prefs.epubSpread === "none" || viewportWidth.value < 860 || reader.chmWeb) return false;
+        if (reader.kind === "epub") return true;
+        if (reader.kind === "pdf") return !reader.pdfNativeMode;
+        if (reader.kind === "text" || reader.kind === "md") return prefs.layoutMode === "paged";
+        return false;
       });
 
       const readerSubtitle = computed(() => {
@@ -1103,36 +2074,92 @@
         }
         if (reader.kind === "pdf") {
           if (reader.pdfNativeMode) return "浏览器原生 PDF 预览";
-          return reader.total ? ("第 " + reader.current + " / " + reader.total + " 页") : "PDF";
+          if (!reader.total) return "PDF";
+          const pageLabel = reader.pdfRightPage > 0 ? (reader.current + "-" + reader.pdfRightPage) : String(reader.current);
+          return "第 " + pageLabel + " / " + reader.total + " 页";
         }
         if (!reader.total) return reader.author || "";
         return (reader.chapterTitle || "") + " · " + (reader.current + 1) + "/" + reader.total;
       });
 
-      /* 将四色护眼主题、字体、字号、行高实时注入 EPUB rendition.themes */
+      function buildCurrentEpubFrameCss() {
+        const themeObj = readerThemeObj.value;
+        const fontObj = READER_FONTS.find((f) => f.key === prefs.font) || READER_FONTS[0];
+        return buildFrameThemeCss(themeObj, {
+          isEpub: true,
+          preserveImageBrightness: epubIsFixedLayout,
+          fontCss: fontObj.css,
+          fontSize: prefs.fontSize,
+          lineHeight: prefs.lineHeight,
+        });
+      }
+
+      /* 将阅读主题、字体、字号、行高实时注入 EPUB rendition.themes，并向每个章节 iframe 写入完整主题样式 */
       function applyEpubThemeAndTypography() {
         if (!epubRenditionInstance) return;
         try {
-          const themeObj = READER_THEMES.find((t) => t.key === prefs.theme) || READER_THEMES[0];
+          const themeObj = readerThemeObj.value;
           const fontObj = READER_FONTS.find((f) => f.key === prefs.font) || READER_FONTS[0];
           const themes = epubRenditionInstance.themes;
           if (!themes) return;
 
-          themes.fontSize(prefs.fontSize + "px");
-          themes.override("color", themeObj.fg);
-          themes.override("background", themeObj.bg);
-          themes.override("font-family", fontObj.css);
-          themes.override("line-height", String(prefs.lineHeight));
+          if (!epubIsFixedLayout) {
+            themes.fontSize(prefs.fontSize + "px");
+            themes.override("font-family", fontObj.css, true);
+            themes.override("line-height", String(prefs.lineHeight), true);
+          }
+          themes.override("color", themeObj.fg, true);
+          themes.override("background", themeObj.bg, true);
+
+          const css = buildCurrentEpubFrameCss();
+          const list = typeof epubRenditionInstance.getContents === "function" ? epubRenditionInstance.getContents() : [];
+          (list || []).forEach((c) => {
+            try {
+              if (epubIsFixedLayout) ensureFixedLayoutDocument(c.document, null, true);
+              injectFrameTheme(c.document, css);
+            } catch (_e) { /* ignore */ }
+          });
+          if (typeof epubRenditionInstance.views === "function") {
+            (epubRenditionInstance.views() || []).forEach((v) => {
+              if (v && v.iframe) v.iframe.style.backgroundColor = themeObj.bg;
+              if (v && v.element) v.element.style.backgroundColor = themeObj.bg;
+            });
+          }
         } catch (_e) {
           /* ignore */
         }
       }
 
+      watch(readerThemeKey, () => {
+        if (!reader.open) return;
+        if (reader.kind === "epub") {
+          applyEpubThemeAndTypography();
+          syncEpubAnnotations();
+        }
+        if (reader.chmWeb) applyChmFrameTheme();
+        syncThemeColorMeta();
+      });
+
+      /* 调整字号/行高/字体后重排并锚定回调整前的 CFI，防止章节缩短后卡在末尾空白页 */
+      watch([() => prefs.font, () => prefs.fontSize, () => prefs.lineHeight], () => {
+        if (!reader.open || reader.kind !== "epub" || !epubRenditionInstance || epubIsFixedLayout) return;
+        if (!epubTypoAnchorCfi) {
+          const loc = epubRenditionInstance.location;
+          epubTypoAnchorCfi = (loc && loc.start && loc.start.cfi) || reader.epubCurrentCfi || "";
+        }
+        applyEpubThemeAndTypography();
+        clearTimeout(epubTypoTimer);
+        epubTypoTimer = setTimeout(() => {
+          const anchor = epubTypoAnchorCfi;
+          epubTypoAnchorCfi = "";
+          if (reader.open && reader.kind === "epub" && epubRenditionInstance) {
+            relayoutEpubReader(true, anchor);
+          }
+        }, 150);
+      });
+
       watch(prefs, (val) => {
         try { localStorage.setItem(READER_PREFS_KEY, JSON.stringify(val)); } catch (_e) { /* ignore */ }
-        if (reader.open && reader.kind === "epub") {
-          applyEpubThemeAndTypography();
-        }
         /* 字号/行高/翻页模式变化前（DOM 尚未重排）记下段落锚点，重排后精准回到同一段落 */
         if (reader.open && (reader.kind === "text" || reader.kind === "md")) {
           const anchor = (isPagedDom() && pagedAnchor && Number.isInteger(pagedAnchor.block))
@@ -1273,6 +2300,8 @@
       const isPaged = computed(() =>
         prefs.layoutMode === "paged" && (reader.kind === "text" || reader.kind === "md"));
       let pageStride = 0;
+      let pagedColStride = 0;
+      let pagedColsPerPage = 1;
       let pagedAnchor = null;   // 当前页锚点：图片加载、转屏、地址栏伸缩重排后据此回到原段落
       let relayoutTimer = null;
       let swipe = null;
@@ -1299,23 +2328,49 @@
       function measurePagedGeometry() {
         const el = readerScrollEl.value;
         const page = el ? el.querySelector(".reader-page") : null;
+        const vp = el ? el.querySelector(".paged-viewport") : null;
         if (!el || !page) return null;
-        const vStride = el.getBoundingClientRect().width || pageStride || 1;
+        const scale = (vp && vp.clientWidth > 0)
+          ? (vp.getBoundingClientRect().width / vp.clientWidth)
+          : (el.clientWidth > 0 ? (el.getBoundingClientRect().width / el.clientWidth) : 1);
+        const vStride = (pagedColStride || el.getBoundingClientRect().width || pageStride || 1) * scale;
         const origin = page.getBoundingClientRect().left;
-        return { el, page, origin, vStride };
+        const cols = pagedColsPerPage || 1;
+        return { el, page, origin, vStride, cols };
       }
 
       function layoutPaged() {
         const el = readerScrollEl.value;
         const page = el ? el.querySelector(".reader-page") : null;
         if (!el || !page) return false;
-        const cs = getComputedStyle(el);
-        const padX = Math.max(12, Math.round(parseFloat(cs.paddingLeft) || 20));
-        const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
         const clientW = el.clientWidth || Math.round(el.getBoundingClientRect().width) || 360;
-        const colW = Math.max(120, clientW - padX * 2);
-        const colGap = clientW - colW;
-        pageStride = colW + colGap;
+        const twoCol = prefs.epubSpread !== "none" && clientW >= 860;
+        pagedColsPerPage = twoCol ? 2 : 1;
+
+        let colW;
+        let colGap;
+        if (twoCol) {
+          const spreadMax = { narrow: 1080, medium: 1280, wide: 1520 }[prefs.width] || 1280;
+          const targetSpread = Math.min(clientW - 48, spreadMax);
+          colGap = clientW >= 1100 ? 56 : 44;
+          colW = Math.max(240, Math.floor((targetSpread - colGap) / 2));
+          const actualSpread = colW * 2 + colGap;
+          const padX = Math.max(24, Math.floor((clientW - actualSpread) / 2));
+          el.style.setProperty("--pg-pad-x", padX + "px");
+          el.style.setProperty("--pg-vp-w", actualSpread + "px");
+        } else {
+          el.style.removeProperty("--pg-pad-x");
+          el.style.removeProperty("--pg-vp-w");
+          const cs = getComputedStyle(el);
+          const padX = Math.max(12, Math.round(parseFloat(cs.paddingLeft) || 20));
+          colW = Math.max(120, clientW - padX * 2);
+          colGap = clientW - colW;
+        }
+
+        const csY = getComputedStyle(el);
+        const padY = (parseFloat(csY.paddingTop) || 0) + (parseFloat(csY.paddingBottom) || 0);
+        pagedColStride = colW + colGap;
+        pageStride = pagedColStride * pagedColsPerPage;
         el.style.setProperty("--pg-w", colW + "px");
         el.style.setProperty("--pg-gap", colGap + "px");
         el.style.setProperty("--pg-h", Math.max(120, Math.floor(el.clientHeight - padY)) + "px");
@@ -1345,7 +2400,7 @@
             }
           }
         }
-        reader.pages = Math.max(1, maxCol + 1);
+        reader.pages = Math.max(1, Math.floor(maxCol / pagedColsPerPage) + 1);
         if (reader.page > reader.pages - 1) reader.page = reader.pages - 1;
         return true;
       }
@@ -1362,7 +2417,7 @@
         const geo = measurePagedGeometry();
         const rects = node ? node.getClientRects() : [];
         if (!geo || !rects.length) return 0;
-        return clamp(startColOfRect(rects[0], geo.origin, geo.vStride), 0, reader.pages - 1);
+        return clamp(Math.floor(startColOfRect(rects[0], geo.origin, geo.vStride) / geo.cols), 0, reader.pages - 1);
       }
 
       /* 记录当前页首个可见块 + 块内已排在前面页的高度比例，并同步计算本页末尾块序号供书签高亮使用 */
@@ -1373,11 +2428,11 @@
         const curPage = reader.page;
         const endColOf = (node) => {
           const rs = node.getClientRects();
-          return rs.length ? endColOfRect(rs[rs.length - 1], geo.origin, geo.vStride) : -1;
+          return rs.length ? Math.floor(endColOfRect(rs[rs.length - 1], geo.origin, geo.vStride) / geo.cols) : -1;
         };
         const startColOf = (node) => {
           const rs = node.getClientRects();
-          return rs.length ? startColOfRect(rs[0], geo.origin, geo.vStride) : 999999;
+          return rs.length ? Math.floor(startColOfRect(rs[0], geo.origin, geo.vStride) / geo.cols) : 999999;
         };
 
         let lo = 0;
@@ -1401,7 +2456,7 @@
         let before = 0;
         Array.from(blocks[lo].getClientRects()).forEach((r) => {
           total += r.height;
-          if (endColOfRect(r, geo.origin, geo.vStride) < curPage) before += r.height;
+          if (Math.floor(endColOfRect(r, geo.origin, geo.vStride) / geo.cols) < curPage) before += r.height;
         });
         const offset = total > 0 ? clamp(before / total, 0, 1) : 0;
         return { block: lo, blockOffset: Math.round(offset * 10000) / 10000 };
@@ -1420,7 +2475,7 @@
           if (acc + rects[i].height > target) { hit = rects[i]; break; }
           acc += rects[i].height;
         }
-        setPage(startColOfRect(hit, geo.origin, geo.vStride), false);
+        setPage(Math.floor(startColOfRect(hit, geo.origin, geo.vStride) / geo.cols), false);
         pagedAnchor = { block: Number(block) || 0, blockOffset: Number(offset) || 0 };
         capturePagedAnchor(readerBlocks());
         return true;
@@ -1540,29 +2595,37 @@
         swipe = null;
       }
 
-      /* EPUB 外框与 PDF 画布区的跟手轻扫翻页手势（放大横向溢出时自动让位给画布平移） */
+      /* EPUB 舞台与 PDF 画布区的跟手轻扫翻页手势（统一使用 clientX/clientY 坐标，规避横屏 screenX 坐标系错乱） */
       function onStageSwipeStart(e) {
         stageSwipe = null;
         if (!reader.open || !e.touches || e.touches.length !== 1 || reader.loading) return;
+        const target = e.target;
+        if (target && target.closest && target.closest("button, a[href], input, textarea, select")) return;
         if (reader.kind === "pdf") {
           if (reader.pdfNativeMode || reader.pdfRendering) return;
+          const sel = window.getSelection ? String(window.getSelection()).trim() : "";
+          if (sel) return;
           const scroller = e.currentTarget;
           if (scroller && scroller.scrollWidth > scroller.clientWidth + 6) return;
         }
         const p = e.touches[0];
-        stageSwipe = { x: p.screenX, y: p.screenY, dx: 0, dir: "", t: Date.now() };
+        stageSwipe = { x: p.clientX, y: p.clientY, dx: 0, dir: "", moved: false, t: Date.now() };
       }
 
       function onStageSwipeMove(e) {
         if (!stageSwipe || !e.touches || e.touches.length !== 1) return;
         const p = e.touches[0];
-        const dx = p.screenX - stageSwipe.x;
-        const dy = p.screenY - stageSwipe.y;
+        const dx = p.clientX - stageSwipe.x;
+        const dy = p.clientY - stageSwipe.y;
+        if (Math.abs(dx) > 8 || Math.abs(dy) > 8) {
+          stageSwipe.moved = true;
+        }
         if (!stageSwipe.dir) {
           if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
           stageSwipe.dir = Math.abs(dx) > Math.abs(dy) * 1.15 ? "h" : "v";
         }
         if (stageSwipe.dir !== "h") return;
+        if (e.cancelable) e.preventDefault();
         stageSwipe.dx = dx;
         if (reader.kind === "epub") {
           setEpubMountTransform(dx * 0.85, 1, 0);
@@ -1574,16 +2637,23 @@
         stageSwipe = null;
         if (!s || !e.changedTouches || !e.changedTouches.length) return;
         const p = e.changedTouches[0];
-        const dx = p.screenX - s.x;
-        const dy = p.screenY - s.y;
+        const dx = p.clientX - s.x;
+        const dy = p.clientY - s.y;
         const dt = Math.max(1, Date.now() - s.t);
+        if (reader.kind === "epub" && !s.moved && Math.hypot(dx, dy) < 10 && dt < 450) {
+          if (Date.now() < suppressTapUntil) return;
+          suppressTapUntil = Date.now() + 480;
+          handleEpubViewportTap(p.clientX, p.clientY);
+          return;
+        }
         if (s.dir === "v" || Math.abs(dx) <= Math.abs(dy) * 1.15) {
           if (reader.kind === "epub") setEpubMountTransform(0, 1, 180);
           return;
         }
         if (Math.abs(dx) > 42 || (Math.abs(dx) > 16 && Math.abs(dx) / dt > 0.3)) {
-          suppressTapUntil = Date.now() + 420;
+          suppressTapUntil = Date.now() + 480;
           if (reader.aaOpen) reader.aaOpen = false;
+          if (annoUi.barOpen) closeAnnoBar();
           if (reader.toolbarVisible) reader.toolbarVisible = false;
           if (reader.kind === "epub") {
             animateEpubTurn(dx < 0 ? "next" : "prev", dx);
@@ -1595,6 +2665,52 @@
           setEpubMountTransform(0, 1, 180);
         }
       }
+
+      function onStageSwipeCancel() {
+        stageSwipe = null;
+        if (reader.kind === "epub") setEpubMountTransform(0, 1, 180);
+      }
+
+      function onEpubStageClick(e) {
+        if (Date.now() < suppressTapUntil) return;
+        if (!reader.open || reader.kind !== "epub" || reader.loading || reader.error || !e) return;
+        const target = e.target;
+        if (target && target.closest && target.closest("button, a[href], input, textarea, select, .reader-status")) return;
+        handleEpubViewportTap(e.clientX, e.clientY);
+      }
+
+      watch(epubStageEl, (el, _prev, onCleanup) => {
+        if (!el) return;
+        const onMove = (ev) => {
+          if (reader.kind === "epub") onStageSwipeMove(ev);
+        };
+        const onWheel = (ev) => {
+          if (reader.kind === "epub") handleEpubWheel(ev);
+        };
+        el.addEventListener("touchmove", onMove, { passive: false });
+        el.addEventListener("wheel", onWheel, { passive: false });
+        onCleanup(() => {
+          el.removeEventListener("touchmove", onMove);
+          el.removeEventListener("wheel", onWheel);
+        });
+      }, { immediate: true });
+
+      const epubStageResizeObserver = typeof ResizeObserver === "function"
+        ? new ResizeObserver(() => {
+            if (!reader.open || reader.kind !== "epub" || !epubRenditionInstance) return;
+            clearTimeout(epubRelayoutTimer);
+            epubRelayoutTimer = setTimeout(() => {
+              if (reader.open && reader.kind === "epub" && epubRenditionInstance) {
+                relayoutEpubReader(false);
+              }
+            }, 120);
+          })
+        : null;
+      watch(epubStageEl, (el) => {
+        if (!epubStageResizeObserver) return;
+        epubStageResizeObserver.disconnect();
+        if (el) epubStageResizeObserver.observe(el);
+      });
 
       function updateActiveHeading() {
         const el = readerScrollEl.value;
@@ -1740,20 +2856,56 @@
 
       /* ------------------------------ 安全销毁 EPUB / PDF 实例 ------------------------------ */
       async function destroyNativeInstances() {
-        if (pdfRenderTask && typeof pdfRenderTask.cancel === "function") {
-          try { pdfRenderTask.cancel(); } catch (_e) { /* ignore */ }
+        pdfRenderSeq++;
+        if (Array.isArray(pdfRenderTasks) && pdfRenderTasks.length) {
+          pdfRenderTasks.forEach((t) => {
+            if (t && typeof t.cancel === "function") {
+              try { t.cancel(); } catch (_e) { /* ignore */ }
+            }
+          });
         }
-        pdfRenderTask = null;
+        pdfRenderTasks = [];
+        if (Array.isArray(pdfTextLayerTasks) && pdfTextLayerTasks.length) {
+          pdfTextLayerTasks.forEach((t) => {
+            if (t && typeof t.cancel === "function") {
+              try { t.cancel(); } catch (_e) { /* ignore */ }
+            }
+          });
+        }
+        pdfTextLayerTasks = [];
 
         if (pdfDocInstance && typeof pdfDocInstance.destroy === "function") {
           try { await pdfDocInstance.destroy(); } catch (_e) { /* ignore */ }
         }
         pdfDocInstance = null;
 
+        clearTimeout(epubLocationsTimer);
+        clearTimeout(epubRelayoutTimer);
+        clearTimeout(epubTypoTimer);
+        clearTimeout(epubTransformResetTimer);
+        clearTimeout(epubOverlayClearSelTimer);
+        clearEpubOverlayLongPress();
+        epubOverlaySwipe = null;
+        epubTypoAnchorCfi = "";
+        epubTurning = false;
+
+        clearEpubRenderedAnnotations();
+        if (epubBookInstance && epubBookInstance.locations) {
+          try {
+            clearTimeout(epubBookInstance.locations.processingTimeout);
+            if (epubBookInstance.locations.q && typeof epubBookInstance.locations.q.stop === "function") {
+              epubBookInstance.locations.q.stop();
+            }
+          } catch (_e) { /* ignore */ }
+        }
         if (epubRenditionInstance && typeof epubRenditionInstance.destroy === "function") {
           try { epubRenditionInstance.destroy(); } catch (_e) { /* ignore */ }
         }
         epubRenditionInstance = null;
+        epubIsFixedLayout = false;
+        reader.epubFixedLayout = false;
+        reader.epubIsTwoPage = false;
+        reader.epubSelecting = false;
 
         if (epubBookInstance && typeof epubBookInstance.destroy === "function") {
           try { epubBookInstance.destroy(); } catch (_e) { /* ignore */ }
@@ -1763,11 +2915,17 @@
         const epubMount = document.getElementById("epub-viewer-mount");
         if (epubMount) epubMount.innerHTML = "";
 
-        const pdfCanvas = document.getElementById("pdf-canvas-mount");
-        if (pdfCanvas) {
-          const ctx = pdfCanvas.getContext("2d");
-          if (ctx) ctx.clearRect(0, 0, pdfCanvas.width, pdfCanvas.height);
-        }
+        ["pdf-canvas-mount", "pdf-canvas-mount-2"].forEach((cid) => {
+          const c = document.getElementById(cid);
+          if (c) {
+            const ctx = c.getContext("2d");
+            if (ctx) ctx.clearRect(0, 0, c.width, c.height);
+          }
+        });
+        ["pdf-text-layer-1", "pdf-text-layer-2", "pdf-hl-layer-1", "pdf-hl-layer-2"].forEach((lid) => {
+          const l = document.getElementById(lid);
+          if (l) l.innerHTML = "";
+        });
       }
 
       /* ------------------------------ TXT / UMD 加载 ------------------------------ */
@@ -1817,12 +2975,104 @@
       }
 
       /* ------------------------------ Markdown 加载 ------------------------------ */
+      /* 清理 Pandoc/网页转 Markdown 留下的固定宽度 `\` 硬折行，避免在双页窄栏下产生碎行 */
+      function normalizeNovelMarkdown(src) {
+        if (!src || !src.includes("\\\n")) return { text: src, normalized: false };
+        const lines = src.replace(/\r\n?/g, "\n").split("\n");
+        let bsLines = 0;
+        for (let i = 0; i < lines.length; i++) {
+          if (/\\$/.test(lines[i])) bsLines++;
+        }
+        if (bsLines < 3) return { text: src, normalized: false };
+
+        let stripFourSpaces = false;
+        for (let i = 0; i < Math.min(6, lines.length); i++) {
+          if (/^- -\s*\\?\s*$/.test(lines[i].trim())) { stripFourSpaces = true; break; }
+        }
+
+        const out = [];
+        let inFence = false;
+        let buf = "";
+        const flushBuf = () => { if (buf) { out.push(buf); buf = ""; } };
+        const isStructural = (s) => /^(?:#{1,6}\s|>|\s*[-*+]\s|\s*\d+\.\s|\||```|~~~|<\/?(?:table|tr|td|th|div|p|a|img|hr|br|ul|ol|li|blockquote|pre|h[1-6])\b)/i.test(s);
+
+        for (let i = 0; i < lines.length; i++) {
+          let raw = lines[i];
+          if (/^\s*(```|~~~)/.test(raw)) {
+            flushBuf();
+            inFence = !inFence;
+            out.push(raw);
+            continue;
+          }
+          if (inFence) { out.push(raw); continue; }
+
+          if (stripFourSpaces) {
+            if (/^- -\s*\\?\s*$/.test(raw.trim())) { flushBuf(); continue; }
+            if (raw.startsWith("    ")) raw = raw.slice(4);
+          }
+
+          if (/^[\s\u00a0\u3000]*\\?[\s\u00a0\u3000]*$/.test(raw)) {
+            flushBuf();
+            if (out.length > 0 && out[out.length - 1] !== "") out.push("");
+            continue;
+          }
+
+          const hasHardBreak = /\\$/.test(raw);
+          const line = hasHardBreak ? raw.slice(0, -1) : raw;
+
+          if (isStructural(line)) {
+            flushBuf();
+            out.push(line);
+            continue;
+          }
+
+          const hasParaIndent = /^[\s\u00a0\u3000]*[\u00a0\u3000]{2,}/.test(line);
+          const cleanText = line
+            .replace(/^[\s\u00a0\u3000]+|[\s\u00a0\u3000]+$/g, "")
+            .replace(/[\s\u00a0\u3000]+(\*\*|__)$/, "$1");
+          if (!cleanText) {
+            flushBuf();
+            if (out.length > 0 && out[out.length - 1] !== "") out.push("");
+            continue;
+          }
+          if (/^[-=]{2,}$/.test(cleanText)) {
+            flushBuf();
+            if (out.length > 0 && out[out.length - 1] !== "") out.push("");
+            out.push("---");
+            out.push("");
+            continue;
+          }
+
+          const formatted = hasParaIndent ? ("\u3000\u3000" + cleanText) : cleanText;
+          if (!buf) {
+            buf = formatted;
+          } else if (hasParaIndent) {
+            flushBuf();
+            out.push("");
+            buf = formatted;
+          } else {
+            const prevChar = buf.slice(-1);
+            const nextChar = cleanText.charAt(0);
+            const needSpace = /[A-Za-z0-9]/.test(prevChar) && /[A-Za-z0-9]/.test(nextChar);
+            buf += (needSpace ? " " : "") + cleanText;
+          }
+
+          if (buf && !hasHardBreak && cleanText.length < 24 && !/[，、；,]$/.test(cleanText)) {
+            flushBuf();
+            out.push("");
+          }
+        }
+        flushBuf();
+        return { text: out.join("\n"), normalized: true };
+      }
+
       function renderMarkdown(src, folder) {
+        const norm = normalizeNovelMarkdown(src || "");
         let html;
         if (window.marked && typeof window.marked.parse === "function") {
-          html = window.marked.parse(src, { gfm: true, breaks: true });
+          html = window.marked.parse(norm.text, { gfm: true, breaks: !norm.normalized });
         } else {
-          html = "<pre><code>" + escapeHtml(src) + "</code></pre>";
+          html = "<pre><code>" + escapeHtml(norm.text) + "</code></pre>";
         }
         html = sanitizeHtml(html);
 
@@ -1880,7 +3130,8 @@
           reader.author = data.author || "";
           const rendered = renderMarkdown(data.content || "", reader.book.folder || "");
           reader.mdToc = rendered.toc;
-          reader.mdHtml = rendered.html;
+          reader.mdRawHtml = rendered.html;
+          rebuildMarkdownWithAnnotations(false);
           reader.loading = false;
 
           await nextTick();
@@ -1921,6 +3172,183 @@
         return out;
       }
 
+      function normalizeEpubHrefBase(href) {
+        const clean = String(href || "").split("#")[0].trim().replace(/^\.\//, "");
+        try {
+          return decodeURIComponent(clean).toLowerCase();
+        } catch (_e) {
+          return clean.toLowerCase();
+        }
+      }
+
+      function isEpubTocActive(item) {
+        if (!item || !item.href || !reader.epubCurrentHref) return false;
+        if (item.href === reader.epubCurrentHref) return true;
+        const a = normalizeEpubHrefBase(item.href);
+        const b = normalizeEpubHrefBase(reader.epubCurrentHref);
+        if (!a || !b) return false;
+        return a === b || a.endsWith("/" + b) || b.endsWith("/" + a);
+      }
+
+      /* 精确计算 EPUB 挂载区偶像素尺寸与栏间距，消除奇数/小数宽度及 DPI 缩放导致的双栏偏移 */
+      function computeEpubStageBox() {
+        const stageEl = epubStageEl.value || document.querySelector(".epub-stage");
+        const mountEl = document.getElementById("epub-viewer-mount");
+        if (!stageEl || !mountEl) return null;
+        const cs = getComputedStyle(stageEl);
+        const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+        const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+        const rawStageW = stageEl.clientWidth || window.innerWidth || 360;
+        const rawStageH = stageEl.clientHeight || window.innerHeight || 600;
+        const availW = Math.max(240, rawStageW - padX);
+        const availH = Math.max(200, rawStageH - padY);
+
+        const wantTwoPage = viewportWidth.value >= 860 && prefs.epubSpread !== "none";
+        const maxW = wantTwoPage ? 1160 : 760;
+        const w = Math.max(240, Math.floor(Math.min(availW, maxW) / 2) * 2);
+        const h = Math.max(200, Math.floor(availH));
+        const gap = wantTwoPage ? (w >= 960 ? 56 : 44) : (w >= 600 ? 48 : 32);
+        const spread = wantTwoPage ? "auto" : "none";
+        const minSpreadWidth = wantTwoPage ? Math.min(700, w) : 99999;
+
+        mountEl.style.width = w + "px";
+        mountEl.style.height = h + "px";
+        return { w, h, gap, spread, minSpreadWidth, wantTwoPage };
+      }
+
+      /* 修复 epub.js 在双栏翻页/跨章/缩放下因 1px 容差不足导致跳页、漂移或末页失灵的问题 */
+      function patchEpubManagerPagination(manager) {
+        if (!manager || manager.__rbookPatched) return;
+        manager.__rbookPatched = true;
+
+        const isHorizPaginatedLtr = () =>
+          Boolean(
+            manager.isPaginated &&
+            manager.settings &&
+            manager.settings.axis === "horizontal" &&
+            (!manager.settings.direction || manager.settings.direction === "ltr")
+          );
+
+        const snapScrollLeft = () => {
+          if (!isHorizPaginatedLtr() || !manager.container || !manager.layout || !manager.layout.delta) return;
+          const delta = manager.layout.delta;
+          const maxLeft = Math.max(0, Math.round((manager.container.scrollWidth - delta) / delta) * delta);
+          const snapped = clamp(Math.round(manager.container.scrollLeft / delta) * delta, 0, maxLeft);
+          if (Math.abs(manager.container.scrollLeft - snapped) > 0.5) {
+            manager.scrollTo(snapped, 0, true);
+          }
+        };
+
+        const origNext = manager.next.bind(manager);
+        manager.next = function () {
+          if (!isHorizPaginatedLtr() || !this.views || !this.views.length || !this.layout || !this.layout.delta) {
+            return origNext();
+          }
+          const delta = this.layout.delta;
+          const cur = Math.round(this.container.scrollLeft / delta) * delta;
+          if (cur + delta + delta <= this.container.scrollWidth + 4) {
+            this.scrollTo(cur + delta, 0, true);
+            return Promise.resolve();
+          }
+          const res = origNext();
+          if (res && typeof res.then === "function") {
+            return res.then((v) => {
+              snapScrollLeft();
+              return v;
+            });
+          }
+          return res;
+        };
+
+        const origPrev = manager.prev.bind(manager);
+        manager.prev = function () {
+          if (!isHorizPaginatedLtr() || !this.views || !this.views.length || !this.layout || !this.layout.delta) {
+            return origPrev();
+          }
+          const delta = this.layout.delta;
+          const cur = Math.round(this.container.scrollLeft / delta) * delta;
+          if (cur > 4) {
+            this.scrollTo(Math.max(0, cur - delta), 0, true);
+            return Promise.resolve();
+          }
+          const res = origPrev();
+          if (res && typeof res.then === "function") {
+            return res.then((v) => {
+              const maxLeft = Math.max(0, Math.round((this.container.scrollWidth - delta) / delta) * delta);
+              this.scrollTo(maxLeft, 0, true);
+              return v;
+            });
+          }
+          return res;
+        };
+
+        const origMoveTo = manager.moveTo.bind(manager);
+        manager.moveTo = function (offset, width) {
+          origMoveTo(offset, width);
+          snapScrollLeft();
+        };
+      }
+
+      async function relayoutEpubReader(forceReload, overrideCfi) {
+        if (!reader.open || reader.kind !== "epub" || !epubRenditionInstance || !epubBookInstance) return;
+        const box = computeEpubStageBox();
+        if (!box) return;
+        const rendition = epubRenditionInstance;
+        const curStage = rendition.manager && rendition.manager._stageSize;
+        const sizeChanged = !curStage || curStage.width !== box.w || curStage.height !== box.h;
+        const curGap = rendition.settings ? rendition.settings.gap : -1;
+        const curSpread = rendition.settings ? rendition.settings.spread : "";
+        const layoutChanged = sizeChanged || curGap !== box.gap || curSpread !== box.spread;
+        if (!forceReload && !layoutChanged) return;
+
+        const targetCfi =
+          overrideCfi ||
+          (rendition.location && rendition.location.start && rendition.location.start.cfi) ||
+          reader.epubCurrentCfi ||
+          reader.epubCurrentHref ||
+          "";
+
+        const wasRestoring = isRestoringProgress;
+        isRestoringProgress = true;
+        reader.epubSelecting = false;
+        try {
+          if (rendition.settings) {
+            rendition.settings.width = box.w;
+            rendition.settings.height = box.h;
+            rendition.settings.gap = box.gap;
+            rendition.settings.spread = box.spread;
+            rendition.settings.minSpreadWidth = box.minSpreadWidth;
+          }
+          if (rendition._layout) {
+            rendition._layout.spread(box.spread, box.minSpreadWidth);
+          }
+          if (sizeChanged) {
+            const hadLoc = Boolean(rendition.location && rendition.location.start);
+            rendition.resize(box.w, box.h, targetCfi || undefined);
+            if (!hadLoc) {
+              await rendition.display(targetCfi || undefined);
+            } else {
+              await rendition.q.enqueue(() => Promise.resolve());
+            }
+          } else {
+            if (rendition.manager) {
+              rendition.manager.clear();
+              rendition.manager.updateLayout();
+            }
+            await rendition.display(targetCfi || undefined);
+          }
+          if (!reader.open || reader.kind !== "epub" || epubRenditionInstance !== rendition) return;
+          applyEpubThemeAndTypography();
+          syncEpubAnnotations();
+          reader.epubIsTwoPage = Boolean(rendition._layout && rendition._layout.divisor === 2);
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        } catch (_e) {
+          /* ignore */
+        } finally {
+          isRestoringProgress = wasRestoring;
+        }
+      }
+
       async function loadEpubBook(initialCfiOrHref, keepRestoreLock) {
         if (!reader.book) return false;
         const seq = ++readerLoadSeq;
@@ -1957,20 +3385,108 @@
             throw new Error("未找到 EPUB 原生挂载容器 #epub-viewer-mount");
           }
           mountEl.innerHTML = "";
+          setEpubMountTransform(0, 1, 0);
 
-          /* 创建非响应式 EPUB 实例 */
+          /* 创建非响应式 EPUB 实例，先解包 metadata / spine 以识别固定版式漫画与方向 */
           const bookInst = markRaw(window.ePub(arrayBuffer));
           epubBookInstance = bookInst;
+          await bookInst.opened;
+          if (seq !== readerLoadSeq || !reader.open) return false;
 
-          const rendition = markRaw(
-            bookInst.renderTo(mountEl, {
-              width: "100%",
-              height: "100%",
-              spread: prefs.epubSpread || "auto",
-              flow: "paginated",
-            })
-          );
+          const metaPkg = (bookInst.package && bookInst.package.metadata) || {};
+          epubIsFixedLayout = metaPkg.layout === "pre-paginated";
+          reader.epubFixedLayout = epubIsFixedLayout;
+
+          /* 固定版式右开本（如日漫 RTL）统一转为与普通书一致的左→右翻页及双页排布，同时规避 epub.js RTL 双页卡死 */
+          if (epubIsFixedLayout && metaPkg.direction === "rtl" && bookInst.spine && Array.isArray(bookInst.spine.spineItems)) {
+            bookInst.spine.spineItems.forEach((sec) => {
+              if (!sec || !Array.isArray(sec.properties)) return;
+              sec.properties = sec.properties.map((p) => {
+                if (p === "page-spread-right") return "page-spread-left";
+                if (p === "page-spread-left") return "page-spread-right";
+                return p;
+              });
+            });
+          }
+
+          /* 在 Contents.fit() 之前为缺失 viewport 的固定版式页面补齐元数据 */
+          if (epubIsFixedLayout && bookInst.spine && bookInst.spine.hooks && bookInst.spine.hooks.content) {
+            try {
+              bookInst.spine.hooks.content.register((doc) => {
+                try { ensureFixedLayoutDocument(doc, metaPkg.viewport, false); } catch (_e) { /* ignore */ }
+              });
+            } catch (_e) { /* ignore */ }
+          }
+
+          const box = computeEpubStageBox();
+          const renderOpts = {
+            width: box ? box.w : "100%",
+            height: box ? box.h : "100%",
+            spread: box ? box.spread : (prefs.epubSpread || "auto"),
+            minSpreadWidth: box ? box.minSpreadWidth : 700,
+            flow: "paginated",
+          };
+          if (box && !epubIsFixedLayout) {
+            renderOpts.gap = box.gap;
+          }
+          if (epubIsFixedLayout && metaPkg.direction === "rtl") {
+            renderOpts.direction = "ltr";
+          }
+
+          const rendition = markRaw(bookInst.renderTo(mountEl, renderOpts));
           epubRenditionInstance = rendition;
+
+          /* 视图挂载时确保 manager 补丁生效，并防止电子书 OPF 的 spread 元数据强制覆盖用户单/双页设置 */
+          rendition.on("attached", () => {
+            if (seq !== readerLoadSeq) return;
+            patchEpubManagerPagination(rendition.manager);
+            if (!epubIsFixedLayout && box) {
+              if (rendition.settings) {
+                rendition.settings.spread = box.spread;
+                rendition.settings.minSpreadWidth = box.minSpreadWidth;
+                rendition.settings.gap = box.gap;
+              }
+              if (rendition._layout) {
+                rendition._layout.spread(box.spread, box.minSpreadWidth);
+              }
+              if (rendition.manager) {
+                rendition.manager.updateLayout();
+              }
+            }
+            reader.epubIsTwoPage = Boolean(rendition._layout && rendition._layout.divisor === 2);
+          });
+
+          rendition.on("layout", (props) => {
+            if (seq === readerLoadSeq) {
+              reader.epubIsTwoPage = Boolean(props && props.divisor === 2);
+            }
+          });
+
+          /* iframe 创建后第一时间同步底色，杜绝切章或初次加载瞬间闪白 */
+          try {
+            rendition.hooks.render.register((view) => {
+              try {
+                const bg = readerThemeObj.value.bg;
+                if (view && view.iframe) view.iframe.style.backgroundColor = bg;
+                if (view && view.element) view.element.style.backgroundColor = bg;
+              } catch (_e) { /* ignore */ }
+            });
+          } catch (_e) { /* ignore */ }
+
+          /* 每个章节 iframe 渲染时写入完整主题样式，并对固定版式单图漫画页进行全容器居中等比适配 */
+          try {
+            rendition.hooks.content.register((contents) => {
+              try {
+                if (epubIsFixedLayout) {
+                  ensureFixedLayoutDocument(contents.document, metaPkg.viewport, true);
+                }
+                injectFrameTheme(contents.document, buildCurrentEpubFrameCss());
+                if (!epubIsFixedLayout) {
+                  bindEpubContentInteractions(contents);
+                }
+              } catch (_e) { /* ignore */ }
+            });
+          } catch (_e) { /* ignore */ }
 
           applyEpubThemeAndTypography();
 
@@ -1999,7 +3515,7 @@
             reader.epubCurrentHref = href;
 
             /* 匹配当前章节名 */
-            const matchedToc = reader.epubToc.find((t) => href && t.href && (t.href === href || t.href.split("#")[0] === href.split("#")[0]));
+            const matchedToc = reader.epubToc.find((t) => href && t.href && (t.href === href || normalizeEpubHrefBase(t.href) === normalizeEpubHrefBase(href)));
             if (matchedToc) {
               reader.chapterTitle = matchedToc.label;
             }
@@ -2010,13 +3526,25 @@
 
             /* 计算百分比进度 */
             let pct = reader.progress;
-            if (bookInst.locations && bookInst.locations.length() > 0 && cfi) {
+            if (!epubIsFixedLayout && bookInst.locations && bookInst.locations.length() > 0 && cfi) {
               const p = bookInst.locations.percentageFromCfi(cfi);
               if (typeof p === "number" && !Number.isNaN(p)) {
                 pct = p * 100;
               }
             } else if (location.start.index !== undefined && bookInst.spine && bookInst.spine.length) {
-              pct = ((location.start.index + 0.5) / Math.max(bookInst.spine.length, 1)) * 100;
+              const totalSpine = Math.max(bookInst.spine.length, 1);
+              if (epubIsFixedLayout) {
+                pct = totalSpine <= 1
+                  ? 100
+                  : (location.start.index <= 0 ? 0 : ((location.start.index + 1) / totalSpine) * 100);
+              } else if (location.atEnd) {
+                pct = 100;
+              } else {
+                const disp = location.start.displayed || {};
+                const dispPage = Math.max(1, Number(disp.page || 1));
+                const dispTotal = Math.max(1, Number(disp.total || 1));
+                pct = ((location.start.index + (dispPage - 1) / dispTotal) / totalSpine) * 100;
+              }
             }
             reader.progress = Math.round(clamp(pct, 0, 100) * 10) / 10;
             scheduleSave();
@@ -2037,21 +3565,37 @@
           }
 
           if (seq !== readerLoadSeq || !reader.open) return false;
+          patchEpubManagerPagination(rendition.manager);
           applyEpubThemeAndTypography();
+          syncEpubAnnotations();
+          reader.epubIsTwoPage = Boolean(rendition._layout && rendition._layout.divisor === 2);
           reader.loading = false;
 
-          /* 后台生成精确 locations 索引供 CFI 百分比换算 */
-          bookInst.ready
-            .then(() => bookInst.locations.generate(1200))
-            .then(() => {
-              if (seq === readerLoadSeq && reader.epubCurrentCfi && bookInst.locations.length() > 0 && !isRestoringProgress) {
-                const p = bookInst.locations.percentageFromCfi(reader.epubCurrentCfi);
-                if (typeof p === "number" && !Number.isNaN(p)) {
-                  reader.progress = Math.round(clamp(p * 100, 0, 100) * 10) / 10;
-                }
-              }
-            })
-            .catch(() => {});
+          /* 等待 reportLocation 的两帧 rAF 完成，避免解除恢复锁瞬间被旧 rAF 覆写进度 */
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+          /* 后台按需生成精确 locations 索引（超过 200 章节的超大合集采用轻量化章节页码估算，防止移动端卡死） */
+          const spineLen = bookInst.spine && bookInst.spine.spineItems ? bookInst.spine.spineItems.length : 0;
+          if (!epubIsFixedLayout && spineLen > 0 && spineLen <= 200) {
+            clearTimeout(epubLocationsTimer);
+            epubLocationsTimer = setTimeout(() => {
+              if (seq !== readerLoadSeq || !reader.open || epubBookInstance !== bookInst) return;
+              bookInst.ready
+                .then(() => {
+                  if (seq !== readerLoadSeq || !reader.open || epubBookInstance !== bookInst) return null;
+                  return bookInst.locations.generate(1600);
+                })
+                .then(() => {
+                  if (seq === readerLoadSeq && reader.epubCurrentCfi && bookInst.locations.length() > 0 && !isRestoringProgress) {
+                    const p = bookInst.locations.percentageFromCfi(reader.epubCurrentCfi);
+                    if (typeof p === "number" && !Number.isNaN(p)) {
+                      reader.progress = Math.round(clamp(p * 100, 0, 100) * 10) / 10;
+                    }
+                  }
+                })
+                .catch(() => {});
+            }, 900);
+          }
 
           return true;
         } catch (err) {
@@ -2067,31 +3611,52 @@
         }
       }
 
-      let epubTurning = false;
-
-      function setEpubMountTransform(tx, op, durMs) {
+      function setEpubMountTransform(tx, _op, durMs) {
         const el = document.getElementById("epub-viewer-mount");
         if (!el) return;
-        el.style.setProperty("--epub-dur", (durMs || 0) + "ms");
-        el.style.setProperty("--epub-tx", Math.round(tx || 0) + "px");
-        el.style.setProperty("--epub-op", op === undefined ? "1" : String(op));
+        clearTimeout(epubTransformResetTimer);
+        const px = Math.round(tx || 0);
+        const dur = Number(durMs || 0);
+        el.style.setProperty("--epub-dur", dur + "ms");
+        if (px === 0 && dur <= 0) {
+          el.style.setProperty("--epub-transform", "none");
+        } else {
+          el.style.setProperty("--epub-transform", "translate3d(" + px + "px, 0, 0)");
+          if (px === 0 && dur > 0) {
+            epubTransformResetTimer = setTimeout(() => {
+              const curEl = document.getElementById("epub-viewer-mount");
+              if (curEl) {
+                curEl.style.setProperty("--epub-dur", "0ms");
+                curEl.style.setProperty("--epub-transform", "none");
+              }
+            }, dur + 20);
+          }
+        }
       }
 
       async function animateEpubTurn(dir) {
-        if (!epubRenditionInstance || epubTurning) return;
+        if (!epubRenditionInstance) return;
+        reader.epubSelecting = false;
+        if (epubTurning) {
+          setEpubMountTransform(0, 1, 160);
+          return;
+        }
         epubTurning = true;
         const isNext = dir === "next";
-        const inShift = isNext ? 26 : -26;
+        const inShift = isNext ? 16 : -16;
         try {
-          if (isNext) await epubRenditionInstance.next();
-          else await epubRenditionInstance.prev();
-          setEpubMountTransform(inShift, 0.42, 0);
+          const turnPromise = isNext ? epubRenditionInstance.next() : epubRenditionInstance.prev();
+          await Promise.race([
+            turnPromise,
+            new Promise((resolve) => setTimeout(resolve, 2500)),
+          ]);
+          setEpubMountTransform(inShift, 1, 0);
           await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-          setEpubMountTransform(0, 1, 180);
+          setEpubMountTransform(0, 1, 160);
         } catch (_e) {
           setEpubMountTransform(0, 1, 0);
         } finally {
-          setTimeout(() => { epubTurning = false; }, 110);
+          setTimeout(() => { epubTurning = false; }, 90);
         }
       }
 
@@ -2104,34 +3669,45 @@
       }
 
       function onEpubTap(e) {
+        if (Date.now() < suppressTapUntil) return;
         if (!reader.open || reader.kind !== "epub" || reader.loading || reader.error || !e) return;
-        if (reader.aaOpen) {
-          reader.aaOpen = false;
-          return;
-        }
-        const viewW = window.innerWidth || document.documentElement.clientWidth || 1;
-        const ratio = e.clientX / viewW;
-        if (ratio < 0.3333) {
-          if (reader.toolbarVisible) reader.toolbarVisible = false;
-          epubPrevPage();
-        } else if (ratio > 0.6667) {
-          if (reader.toolbarVisible) reader.toolbarVisible = false;
-          epubNextPage();
-        } else {
-          reader.toolbarVisible = !reader.toolbarVisible;
-        }
+        handleEpubViewportTap(e.clientX, e.clientY);
       }
 
       function goEpubHref(href) {
         if (!href || !epubRenditionInstance) return;
+        reader.epubSelecting = false;
         if (window.innerWidth <= 820) reader.tocOpen = false;
-        try { epubRenditionInstance.display(href); } catch (_e) { /* ignore */ }
+        try {
+          if (epubBookInstance && epubBookInstance.spine && typeof epubBookInstance.spine.get === "function") {
+            let resolved = epubBookInstance.spine.get(href);
+            if (!resolved) {
+              const targetBase = normalizeEpubHrefBase(href);
+              const items = epubBookInstance.spine.spineItems || [];
+              const hit = items.find((it) => {
+                const itBase = normalizeEpubHrefBase(it && it.href);
+                return itBase && (itBase === targetBase || itBase.endsWith("/" + targetBase) || targetBase.endsWith("/" + itBase));
+              });
+              if (hit && hit.href) {
+                const hashIdx = String(href).indexOf("#");
+                const frag = hashIdx >= 0 ? String(href).slice(hashIdx) : "";
+                epubRenditionInstance.display(hit.href + frag);
+                return;
+              }
+            }
+          }
+          epubRenditionInstance.display(href);
+        } catch (_e) { /* ignore */ }
       }
 
-      function setEpubSpread(mode) {
+      async function setEpubSpread(mode) {
         prefs.epubSpread = mode === "none" ? "none" : "auto";
-        if (epubRenditionInstance && typeof epubRenditionInstance.spread === "function") {
-          try { epubRenditionInstance.spread(prefs.epubSpread); } catch (_e) { /* ignore */ }
+        await nextTick();
+        if (reader.open && reader.kind === "epub" && epubRenditionInstance) {
+          await relayoutEpubReader(true);
+        }
+        if (reader.open && reader.kind === "pdf" && !reader.pdfNativeMode && pdfDocInstance) {
+          nextTick(() => renderPdfPage(reader.current || 1));
         }
       }
 
@@ -2139,57 +3715,115 @@
         setEpubSpread(prefs.epubSpread === "auto" ? "none" : "auto");
       }
 
-      /* ------------------------------ PDF 阅读内核 (PDF.js + CMap 中文修复 + 64KB Range 流式) ------------------------------ */
+      watch(isTwoPageMode, () => {
+        if (!reader.open) return;
+        if (reader.kind === "pdf" && !reader.pdfNativeMode && pdfDocInstance) {
+          nextTick(() => renderPdfPage(reader.current || 1));
+        } else if ((reader.kind === "text" || reader.kind === "md") && isPaged.value) {
+          scheduleRelayout();
+        }
+      });
+
+      /* ------------------------------ PDF 阅读内核 (PDF.js + CMap 中文修复 + 64KB Range 流式 + 双页并排) ------------------------------ */
+      async function renderSinglePdfCanvas(canvasId, pageNum, availW, twoPage, renderSeq, slotNum) {
+        const page = await pdfDocInstance.getPage(pageNum);
+        if (renderSeq !== pdfRenderSeq || !reader.open || reader.kind !== "pdf") return;
+        const canvas = document.getElementById(canvasId);
+        if (!canvas) return;
+
+        const baseViewport = page.getViewport({ scale: 1 });
+        const fitWidth = twoPage
+          ? Math.min(Math.max(200, Math.floor((availW - 16) / 2)), 820)
+          : Math.min(availW, 1080);
+        const fitScale = baseViewport.width > 0 ? (fitWidth / baseViewport.width) : 1;
+        const userZoom = clamp(Number(reader.pdfScale) || 1.0, 0.5, 3.0);
+        const actualScale = fitScale * userZoom;
+
+        const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+        const viewport = page.getViewport({ scale: actualScale });
+        const cssW = Math.max(1, Math.round(viewport.width));
+        const cssH = Math.max(1, Math.round(viewport.height));
+        canvas.width = Math.round(cssW * dpr);
+        canvas.height = Math.round(cssH * dpr);
+        canvas.style.width = cssW + "px";
+        canvas.style.height = cssH + "px";
+
+        const ctx = canvas.getContext("2d", { alpha: false });
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, viewport.width, viewport.height);
+
+        const task = page.render({ canvasContext: ctx, viewport: viewport });
+        pdfRenderTasks.push(task);
+        await task.promise;
+        if (renderSeq !== pdfRenderSeq || !reader.open || reader.kind !== "pdf") return;
+        await renderPdfTextLayerForSlot(page, viewport, pageNum, slotNum || 1, renderSeq);
+      }
+
       async function renderPdfPage(pageNum) {
         if (!pdfDocInstance || !reader.open || reader.kind !== "pdf" || reader.pdfNativeMode) return;
-        const targetPage = clamp(Math.round(Number(pageNum) || 1), 1, reader.total || 1);
-        reader.current = targetPage;
-        reader.pdfPageInput = targetPage;
+        const seq = ++pdfRenderSeq;
+        const rawTarget = clamp(Math.round(Number(pageNum) || 1), 1, reader.total || 1);
+        const twoPage = isTwoPageMode.value && (reader.total || 1) > 1;
+        const leftPage = twoPage
+          ? (rawTarget % 2 === 1 ? rawTarget : Math.max(1, rawTarget - 1))
+          : rawTarget;
+        const rightPage = (twoPage && leftPage < reader.total) ? leftPage + 1 : 0;
+
+        reader.current = leftPage;
+        reader.pdfRightPage = rightPage;
+        reader.pdfPageInput = leftPage;
         reader.pdfRendering = true;
 
         try {
-          if (pdfRenderTask && typeof pdfRenderTask.cancel === "function") {
-            try { pdfRenderTask.cancel(); } catch (_e) { /* ignore */ }
+          if (pdfRenderTasks.length) {
+            pdfRenderTasks.forEach((t) => {
+              if (t && typeof t.cancel === "function") {
+                try { t.cancel(); } catch (_e) { /* ignore */ }
+              }
+            });
+            pdfRenderTasks = [];
           }
-          const page = await pdfDocInstance.getPage(targetPage);
+          if (pdfTextLayerTasks.length) {
+            pdfTextLayerTasks.forEach((t) => {
+              if (t && typeof t.cancel === "function") {
+                try { t.cancel(); } catch (_e) { /* ignore */ }
+              }
+            });
+            pdfTextLayerTasks = [];
+          }
+
           const canvas = document.getElementById("pdf-canvas-mount");
           if (!canvas) return;
-
-          const scroller = canvas.parentElement;
-          const baseViewport = page.getViewport({ scale: 1 });
+          const scroller = canvas.closest(".pdf-canvas-scroller") || canvas.parentElement;
           const padX = window.innerWidth <= 820 ? 16 : 32;
           const availW = scroller && scroller.clientWidth > 0
             ? Math.max(240, scroller.clientWidth - padX)
             : Math.max(240, window.innerWidth - padX);
-          /* 100% (pdfScale=1.0) 自适应贴合视口可用宽度（桌面大屏舒适上限 1080px），严格保持原始长宽比 */
-          const fitWidth = Math.min(availW, 1080);
-          const fitScale = baseViewport.width > 0 ? (fitWidth / baseViewport.width) : 1;
-          const userZoom = clamp(Number(reader.pdfScale) || 1.0, 0.5, 3.0);
-          const actualScale = fitScale * userZoom;
-
-          const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
-          const viewport = page.getViewport({ scale: actualScale });
-          const cssW = Math.max(1, Math.round(viewport.width));
-          const cssH = Math.max(1, Math.round(viewport.height));
-          canvas.width = Math.round(cssW * dpr);
-          canvas.height = Math.round(cssH * dpr);
-          canvas.style.width = cssW + "px";
-          canvas.style.height = cssH + "px";
-          if (scroller && userZoom <= 1.0) {
+          if (scroller && clamp(Number(reader.pdfScale) || 1.0, 0.5, 3.0) <= 1.0) {
             scroller.scrollLeft = 0;
           }
 
-          const ctx = canvas.getContext("2d", { alpha: false });
-          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-          ctx.fillStyle = "#ffffff";
-          ctx.fillRect(0, 0, viewport.width, viewport.height);
+          await renderSinglePdfCanvas("pdf-canvas-mount", leftPage, availW, twoPage, seq, 1);
+          if (seq !== pdfRenderSeq) return;
 
-          const task = page.render({ canvasContext: ctx, viewport: viewport });
-          pdfRenderTask = task;
-          await task.promise;
-          pdfRenderTask = null;
+          if (rightPage > 0) {
+            await renderSinglePdfCanvas("pdf-canvas-mount-2", rightPage, availW, true, seq, 2);
+          } else {
+            const c2 = document.getElementById("pdf-canvas-mount-2");
+            if (c2) {
+              const ctx2 = c2.getContext("2d");
+              if (ctx2) ctx2.clearRect(0, 0, c2.width, c2.height);
+            }
+            const t2 = document.getElementById("pdf-text-layer-2");
+            if (t2) t2.innerHTML = "";
+            const h2 = document.getElementById("pdf-hl-layer-2");
+            if (h2) h2.innerHTML = "";
+          }
+          if (seq !== pdfRenderSeq) return;
 
-          reader.progress = Math.round((targetPage / Math.max(reader.total, 1)) * 1000) / 10;
+          const shownEnd = rightPage > 0 ? rightPage : leftPage;
+          reader.progress = Math.round((shownEnd / Math.max(reader.total, 1)) * 1000) / 10;
           if (!isRestoringProgress) {
             scheduleSave();
           }
@@ -2198,7 +3832,10 @@
             /* 单页渲染异常静默处理 */
           }
         } finally {
-          reader.pdfRendering = false;
+          if (seq === pdfRenderSeq) {
+            pdfRenderTasks = [];
+            reader.pdfRendering = false;
+          }
         }
       }
 
@@ -2304,11 +3941,16 @@
       }
 
       function pdfPrevPage() {
-        if (reader.current > 1) goPdfPage(reader.current - 1);
+        const step = isTwoPageMode.value ? 2 : 1;
+        if (reader.current > 1) goPdfPage(Math.max(1, reader.current - step));
       }
 
       function pdfNextPage() {
-        if (reader.current < reader.total) goPdfPage(reader.current + 1);
+        const shownEnd = reader.pdfRightPage > 0 ? reader.pdfRightPage : reader.current;
+        if (shownEnd < reader.total) {
+          const step = isTwoPageMode.value ? 2 : 1;
+          goPdfPage(Math.min(reader.total, reader.current + step));
+        }
       }
 
       function adjustPdfZoom(delta) {
@@ -2328,13 +3970,33 @@
       }
 
       /* ------------------------------ 打开阅读器与 100% 精准续读时序控制 ------------------------------ */
-      async function openBook(book) {
+      async function openBook(book, targetAnnotation) {
+        if (!book || !book.rel_key) return;
         menuKey.value = null;
         clearTimeout(readerSaveTimer);
         clearTimeout(resumeBannerTimer);
 
-        /* 1. 严格在初始化前读取该书已保存的 locator、progress 与 bookmarks，并立即加锁 isRestoringProgress = true */
+        /* 1. 严格在初始化前加锁，并向后端拉取该书最新状态防止多端旧列表反向覆盖进度 */
         isRestoringProgress = true;
+        const openReqSeq = ++readerLoadSeq;
+        try {
+          const fresh = await apiFetch("/api/state?path=" + encodeURIComponent(book.rel_key), null, 2500);
+          if (openReqSeq !== readerLoadSeq) return;
+          if (fresh && fresh.state) {
+            book = Object.assign({}, book, {
+              progress: fresh.state.progress !== undefined ? fresh.state.progress : book.progress,
+              status: fresh.state.status !== undefined ? fresh.state.status : book.status,
+              favorite: fresh.state.favorite !== undefined ? fresh.state.favorite : book.favorite,
+              locator: fresh.state.locator !== undefined ? fresh.state.locator : book.locator,
+              bookmarks: Array.isArray(fresh.state.bookmarks) ? fresh.state.bookmarks : book.bookmarks,
+            });
+            patchLocalBook(book.rel_key, fresh.state);
+          }
+        } catch (_e) {
+          /* 离线或超时时平滑回退到本地缓存条目 */
+        }
+        if (openReqSeq !== readerLoadSeq) return;
+
         const savedProgress = Number(book.progress || 0);
         const savedLocator = parseLocator(book.locator);
         const savedBookmarks = Array.isArray(book.bookmarks) ? book.bookmarks.slice() : [];
@@ -2342,11 +4004,13 @@
         await destroyNativeInstances();
 
         const ext = (book.ext || "").toLowerCase();
+        const isKindle = KINDLE_EXTS.includes(ext);
         reader.book = book;
         if (ext === "epub") reader.kind = "epub";
         else if (ext === "pdf") reader.kind = "pdf";
         else if (ext === "md") reader.kind = "md";
         else reader.kind = "text";
+        reader.kindlePrepared = !isKindle;
 
         reader.title = book.title;
         reader.author = "";
@@ -2355,22 +4019,33 @@
         reader.total = 0;
         reader.chapterTitle = "";
         reader.content = "";
+        reader.mdRawHtml = "";
         reader.mdHtml = "";
         reader.mdToc = [];
         reader.activeHeading = "";
         reader.epubToc = [];
         reader.epubCurrentCfi = "";
         reader.epubCurrentHref = "";
+        reader.epubFixedLayout = false;
         reader.pdfToc = [];
         reader.pdfScale = 1.0;
         reader.pdfPageInput = 1;
+        reader.pdfRightPage = 0;
         reader.pdfRendering = false;
         reader.pdfNativeMode = false;
         reader.pdfInvertManual = null;
+        reader.themePicked = false;
+        reader.chmInvert = loadChmInvertMap()[book.rel_key] === true;
         reader.error = "";
         reader.tocOpen = false;
         reader.drawerTab = "toc";
         reader.bookmarks = savedBookmarks;
+        reader.annotations = [];
+        reader.notesQuery = "";
+        reader.notesFilter = "all";
+        closeAnnoBar();
+        closeNoteEditor();
+        pendingSelection.value = null;
         reader.currentScrollRatio = 0;
         reader.currentBlock = -1;
         reader.pageEndBlock = -1;
@@ -2392,12 +4067,14 @@
 
         await nextTick();
 
-        /* CHM：并行拉取原版网页信息（主页 / 层级目录），按记忆或推荐自动进入原版网页模式 */
-        if (ext === "chm") {
+        router.syncUrl(libraryStore.currentRoutePayload({ readerKey: book.rel_key, readerPushed: true }), false);
+
+        /* CHM：并行拉取原版网页信息（从笔记直达纯文本标注时不自动切网页模式） */
+        if (ext === "chm" && !targetAnnotation) {
           initChmWeb(book, savedLocator);
         }
 
-        /* 后台静默同步本书最新书签列表 */
+        /* 后台静默同步本书最新书签列表与标记笔记列表 */
         apiFetch("/api/bookmarks?path=" + encodeURIComponent(book.rel_key), null, 6000)
           .then((res) => {
             if (res && Array.isArray(res.bookmarks) && reader.book && reader.book.rel_key === book.rel_key) {
@@ -2406,11 +4083,30 @@
             }
           })
           .catch(() => {});
+        const annoPromise = loadBookAnnotations(book);
 
         let restoredOk = false;
         let hadSavedPosition = false;
 
         try {
+          if (isKindle) {
+            const openSeq = ++readerLoadSeq;
+            reader.loading = true;
+            try {
+              const prep = await apiFetch("/api/kindle/prepare?path=" + encodeURIComponent(book.rel_key), null, 50000);
+              if (openSeq !== readerLoadSeq || !reader.open) return;
+              reader.kind = prep.kind || "epub";
+              if (prep.author) reader.author = prep.author;
+              reader.kindlePrepared = true;
+            } catch (err) {
+              if (openSeq === readerLoadSeq) {
+                reader.loading = false;
+                reader.error = err.message || "Kindle 电子书解析失败";
+              }
+              return;
+            }
+          }
+
           if (reader.kind === "epub") {
             const targetCfi = savedLocator.cfi || savedLocator.href || "";
             hadSavedPosition = Boolean(targetCfi || savedProgress > 1);
@@ -2438,7 +4134,12 @@
             }
           }
 
-          if (restoredOk && hadSavedPosition) {
+          if (targetAnnotation && restoredOk && reader.open && reader.book && reader.book.rel_key === book.rel_key) {
+            await annoPromise;
+            if (reader.open && reader.book && reader.book.rel_key === book.rel_key) {
+              await jumpToAnnotation(targetAnnotation);
+            }
+          } else if (restoredOk && hadSavedPosition) {
             triggerResumeBanner("已为您自动定位至上次阅读位置");
           }
         } finally {
@@ -2448,6 +4149,34 @@
       }
 
       /* ------------------------------ CHM 原版网页模式 ------------------------------ */
+      const CHM_INVERT_KEY = "rbook.chmInvert";
+      function loadChmInvertMap() {
+        try { return JSON.parse(localStorage.getItem(CHM_INVERT_KEY) || "{}") || {}; } catch (_e) { return {}; }
+      }
+
+      /* 染色模式：向同源 CHM 网页注入主题样式；反色模式下移除注入，改由外层 CSS 滤镜 + 着色层处理 */
+      function applyChmFrameTheme() {
+        const frame = chmFrameEl.value;
+        if (!frame) return;
+        try {
+          const doc = frame.contentWindow && frame.contentWindow.document;
+          const css = (reader.chmInvert && readerThemeObj.value.dark) ? "" : buildFrameThemeCss(readerThemeObj.value);
+          injectFrameTheme(doc, css);
+        } catch (_e) { /* ignore */ }
+      }
+
+      function toggleChmInvert() {
+        reader.chmInvert = !reader.chmInvert;
+        const map = loadChmInvertMap();
+        if (reader.book) {
+          if (reader.chmInvert) map[reader.book.rel_key] = true;
+          else delete map[reader.book.rel_key];
+          try { localStorage.setItem(CHM_INVERT_KEY, JSON.stringify(map)); } catch (_e) { /* ignore */ }
+        }
+        applyChmFrameTheme();
+        showToast(reader.chmInvert ? "已切换为反色模式（适合白底图片页面）" : "已切换为染色模式", "info");
+      }
+
       function chmKeyToUrl(key, anchor) {
         const info = reader.chmInfo;
         if (!info || !key) return "about:blank";
@@ -2581,7 +4310,25 @@
           const win = frame.contentWindow;
           key = chmUrlToKey(win.location.pathname);
           title = (win.document && win.document.title) || "";
-          /* 网页内按 Esc 也能关闭目录 / 返回书架；← 键后退 */
+          applyChmFrameTheme();
+          /* 页面内跳转时尽早给新文档注入主题，减少加载过程中的白屏闪烁 */
+          const oldDoc = win.document;
+          win.addEventListener("pagehide", () => {
+            let tries = 0;
+            const poll = () => {
+              tries++;
+              try {
+                const d = frame.contentWindow && frame.contentWindow.document;
+                if (d && d !== oldDoc && d.documentElement) { applyChmFrameTheme(); return; }
+              } catch (_e) { return; }
+              if (tries < 120) requestAnimationFrame(poll);
+            };
+            requestAnimationFrame(poll);
+          });
+          /* 网页内点击关闭 Aa 面板；按 Esc 也能关闭目录 / 返回书架 */
+          win.document.addEventListener("click", () => {
+            if (reader.aaOpen) reader.aaOpen = false;
+          });
           win.document.addEventListener("keydown", (ev) => {
             if (ev.key === "Escape") {
               if (reader.tocOpen) reader.tocOpen = false;
@@ -2635,6 +4382,10 @@
       });
 
       function retryReader() {
+        if (reader.book && !reader.kindlePrepared) {
+          openBook(reader.book);
+          return;
+        }
         const loc = reader.book ? parseLocator(reader.book.locator) : {};
         if (reader.kind === "epub") loadEpubBook(reader.epubCurrentCfi || loc.cfi || "", false);
         else if (reader.kind === "pdf") loadPdfBook(reader.current || loc.page || 1, reader.pdfScale, false);
@@ -2675,7 +4426,8 @@
 
       async function openDrawerTab(tabName) {
         reader.aaOpen = false;
-        const targetTab = tabName === "bookmarks" ? "bookmarks" : "toc";
+        closeAnnoBar();
+        const targetTab = (tabName === "bookmarks" || tabName === "notes") ? tabName : "toc";
         if (reader.tocOpen && reader.drawerTab === targetTab) {
           reader.tocOpen = false;
           return;
@@ -2731,10 +4483,12 @@
         reader.isFullscreen = isFullscreenActive();
       }
 
-      async function closeReader() {
+      async function closeReader(opts) {
+        const closeOpts = opts || {};
         clearTimeout(readerSaveTimer);
         clearTimeout(resumeBannerTimer);
         isRestoringProgress = false;
+        const prevStatus = (reader.book && reader.book.status) || "new";
         const payload = buildReaderPayload();
         readerLoadSeq++;
         exitFullscreenSafe();
@@ -2742,6 +4496,9 @@
         reader.open = false;
         reader.tocOpen = false;
         reader.aaOpen = false;
+        closeAnnoBar();
+        closeNoteEditor();
+        pendingSelection.value = null;
         reader.resumeBanner = false;
         reader.chmWeb = false;
         reader.chmInfo = null;
@@ -2749,15 +4506,25 @@
         const closedBookmarks = reader.bookmarks.slice();
         reader.book = null;
         if (payload) {
-          /* 立即乐观刷新书架封面底部百分比与 NEW 徽章 */
+          const nextStatus = payload.progress >= 99.5
+            ? "finished"
+            : (prevStatus === "want" || prevStatus === "finished" ? prevStatus : "reading");
           patchLocalBook(payload.rel_key, {
             progress: payload.progress,
-            status: payload.progress >= 99.5 ? "finished" : "reading",
+            status: nextStatus,
             locator: payload.locator,
             bookmarks: closedBookmarks,
             updated_at: Date.now() / 1000,
           });
+          adjustStatusCounts(prevStatus, nextStatus);
           await saveReaderState(payload);
+          refreshRecentBooks();
+        }
+        if (!closeOpts.fromPopstate && router.isReaderInHistory()) {
+          ignoreNextPopstate = true;
+          window.history.back();
+        } else if (!closeOpts.fromPopstate) {
+          libraryStore.syncRoute(true);
         }
         /* 若配置了 peer_sync_url，退出阅读器时后台静默触发一次双向同步 */
         if (config.peer_sync_url) {
@@ -2819,15 +4586,36 @@
         if (!reader.open || !e) return;
         if (Date.now() < suppressTapUntil) return;
         const target = e.target;
-        if (target && target.closest && target.closest("button, a, input, textarea, select, label, .chapter-nav, .pdf-bottom-bar, .md-outline, .aa-panel, .toc-drawer")) {
+        if (target && target.closest && target.closest("button, a, input, textarea, select, label, .chapter-nav, .pdf-bottom-bar, .md-outline, .aa-panel, .toc-drawer, .anno-bar, .note-editor-card")) {
           return;
         }
         const sel = window.getSelection ? window.getSelection() : null;
         if (sel && String(sel.toString()).trim().length > 0) {
           return;
         }
+        /* 点击 TXT / MD 正文中已有的高亮标记，或 PDF 高亮块/笔记角标：展开顶栏与操作条 */
+        const markHit = target && target.closest ? target.closest("mark.rbook-hl[data-anno-id], .pdf-hl-note-badge[data-anno-id], .pdf-hl-rect[data-anno-id]") : null;
+        if (markHit) {
+          const aid = markHit.getAttribute("data-anno-id");
+          if (aid) {
+            openExistingAnnotationBar(aid);
+            return;
+          }
+        }
+        if (reader.kind === "pdf" && !reader.pdfNativeMode) {
+          const pdfHitId = findPdfAnnotationAtPoint(e.clientX, e.clientY);
+          if (pdfHitId) {
+            openExistingAnnotationBar(pdfHitId);
+            return;
+          }
+        }
+        pendingSelection.value = null;
         if (reader.aaOpen) {
           reader.aaOpen = false;
+          return;
+        }
+        if (annoUi.barOpen) {
+          closeAnnoBar();
           return;
         }
         if (reader.tocOpen) {
@@ -2845,315 +4633,274 @@
         }
       }
 
-      /* ------------------------------ 深浅色主题 ------------------------------ */
-      function applyDark(val) {
-        document.documentElement.classList.toggle("dark", !!val);
-        const meta = document.querySelector('meta[name="theme-color"]');
-        if (meta) meta.setAttribute("content", val ? "#1c1c1e" : "#f5f5f7");
+      /* ------------------------------ 主页三态主题：浅 → 深 → 墨(OLED) ------------------------------ */
+      function applyHomeTheme(mode) {
+        const root = document.documentElement;
+        root.classList.toggle("dark", mode !== "light");
+        root.classList.toggle("oled", mode === "oled");
+        syncThemeColorMeta();
+      }
+
+      /* 浏览器状态栏与根背景同步：消除 Safari/Edge/iOS 安全区、橡皮筋回弹与地址栏伸缩露出的白边/异色边 */
+      function syncThemeColorMeta() {
+        const color = reader.open ? readerThemeObj.value.bg : (HOME_THEME_COLORS[themeMode.value] || HOME_THEME_COLORS.light);
+        const dark = reader.open ? Boolean(readerThemeObj.value.dark) : (themeMode.value !== "light");
+        try {
+          document.documentElement.style.backgroundColor = color;
+          document.documentElement.style.colorScheme = dark ? "dark" : "light";
+          if (document.body) document.body.style.backgroundColor = color;
+          const meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute("content", color);
+        } catch (_e) { /* ignore */ }
       }
 
       function toggleDark() {
-        isDark.value = !isDark.value;
+        const idx = HOME_THEME_MODES.indexOf(themeMode.value);
+        themeMode.value = HOME_THEME_MODES[(idx + 1) % HOME_THEME_MODES.length];
       }
 
-      watch(isDark, (val) => {
-        applyDark(val);
-        try { localStorage.setItem("rbook.dark", val ? "1" : "0"); } catch (_e) { /* ignore */ }
+      watch(themeMode, (val) => {
+        applyHomeTheme(val);
+        try {
+          localStorage.setItem("rbook.theme", val);
+          localStorage.setItem("rbook.dark", val === "light" ? "0" : "1");
+        } catch (_e) { /* ignore */ }
       });
 
-      /* ------------------------------ 进度同步 ------------------------------ */
-      async function runSync(peerUrl) {
-        syncing.value = true;
-        try {
-          const payload = peerUrl ? { peer_sync_url: peerUrl } : {};
-          const res = await postJson("/api/sync/trigger", payload, 20000);
-          if (res.status === "ok") {
-            showToast("同步完成：本地更新 " + (res.updated_local || 0) + " 项，对端更新 " + (res.updated_remote || 0) + " 项", "success");
-            await loadLibrary(false, false);
-          } else if (res.status === "skipped") {
-            showToast("请先在设置中填写对端服务器 URL", "info");
-          } else {
-            showToast(res.message || "同步失败", "error");
-          }
-        } catch (err) {
-          showToast("同步失败：" + err.message, "error");
-        } finally {
-          syncing.value = false;
-        }
+      watch(() => reader.open, () => syncThemeColorMeta());
+
+    /* ------------------------------ 全局事件与生命周期 ------------------------------ */
+    function onDocClick() {
+      if (menuKey.value) menuKey.value = null;
+      if (reader.aaOpen) reader.aaOpen = false;
+    }
+
+    function onKeydown(e) {
+      const tag = (e.target && e.target.tagName) || "";
+      const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+      if (e.key === "Escape") {
+        if (annoUi.editorOpen) { requestCloseNoteEditor(); return; }
+        if (annoUi.barOpen) { closeAnnoBar(); return; }
+        if (menuKey.value) { menuKey.value = null; return; }
+        if (reader.aaOpen) { reader.aaOpen = false; return; }
+        if (reader.tocOpen) { reader.tocOpen = false; return; }
+        if (reader.open) { closeReader(); return; }
+        if (settingsStore.settingsOpen.value) { settingsStore.closeSettings(); return; }
+        if (sidebarOpen.value) { sidebarOpen.value = false; }
+        return;
       }
-
-      function triggerSync() {
-        runSync(null);
-      }
-
-      function syncNowFromSettings() {
-        runSync(draft.peer_sync_url || null);
-      }
-
-      async function exportProgress() {
-        try {
-          const data = await apiFetch("/api/sync/state", null, 10000);
-          const blob = new Blob([JSON.stringify({ state: data.state || {} }, null, 2)], { type: "application/json" });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement("a");
-          const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
-          a.href = url;
-          a.download = "rbook-progress-" + stamp + ".json";
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          setTimeout(() => URL.revokeObjectURL(url), 1000);
-          showToast("进度与书签已导出", "success");
-        } catch (err) {
-          showToast("导出失败：" + err.message, "error");
-        }
-      }
-
-      async function importProgress() {
-        let parsed;
-        try {
-          parsed = JSON.parse(importText.value);
-        } catch (_e) {
-          showToast("JSON 格式不正确", "error");
-          return;
-        }
-        if (!parsed || typeof parsed !== "object") {
-          showToast("JSON 内容为空", "error");
-          return;
-        }
-        try {
-          const payload = parsed.state ? parsed : { state: parsed };
-          const res = await postJson("/api/sync/merge", payload, 10000);
-          showToast("导入完成：更新 " + (res.updated_count || 0) + " 项", "success");
-          importText.value = "";
-          importOpen.value = false;
-          await loadLibrary(false, false);
-        } catch (err) {
-          showToast("导入失败：" + err.message, "error");
-        }
-      }
-
-      /* ------------------------------ 设置中心 ------------------------------ */
-      function openSettings() {
-        draft.media_dirs = config.media_dirs.slice();
-        draft.cloud_restricted_mode = config.cloud_restricted_mode;
-        draft.peer_sync_url = config.peer_sync_url;
-        explorerOpen.value = false;
-        importOpen.value = false;
-        settingsOpen.value = true;
-        sidebarOpen.value = false;
-      }
-
-      function closeSettings() {
-        settingsOpen.value = false;
-      }
-
-      function removeMediaDir(idx) {
-        draft.media_dirs.splice(idx, 1);
-      }
-
-      function pickDir(path) {
-        if (!path) return;
-        if (!draft.media_dirs.includes(path)) {
-          draft.media_dirs.push(path);
-          showToast("已选中：" + path, "success");
-        }
-      }
-
-      async function loadHostDir(path) {
-        if (!path) return;
-        explorerLoading.value = true;
-        explorer.warning = "";
-        try {
-          const data = await apiFetch("/api/fs/dirs?path=" + encodeURIComponent(path), null, 8000);
-          explorer.current_path = data.current_path || path;
-          explorer.parent_path = data.parent_path || null;
-          explorer.shortcuts = Array.isArray(data.shortcuts) ? data.shortcuts : [];
-          explorer.dirs = Array.isArray(data.dirs) ? data.dirs : [];
-          explorer.warning = data.warning || "";
-        } catch (err) {
-          explorer.dirs = [];
-          explorer.warning = "读取宿主机目录失败：" + err.message;
-        } finally {
-          explorerLoading.value = false;
-        }
-      }
-
-      function openExplorer() {
-        explorerOpen.value = true;
-        const start = draft.media_dirs.length ? draft.media_dirs[draft.media_dirs.length - 1] : "/";
-        loadHostDir(start);
-      }
-
-      const explorerShortcuts = computed(() => {
-        const base = ["/", "/srv/oc/gdrive", "/mnt", "/home"];
-        (explorer.shortcuts || []).forEach((s) => { if (!base.includes(s)) base.push(s); });
-        return base;
-      });
-
-      function shortcutLabel(path) {
-        if (path === "/") return "/";
-        const base = ["/srv/oc/gdrive", "/mnt", "/home"];
-        if (base.includes(path)) return path;
-        const parts = path.split("/").filter(Boolean);
-        return "📦 " + (parts[parts.length - 1] || path);
-      }
-
-      const hostCrumbs = computed(() => {
-        const cur = explorer.current_path || "/";
-        const parts = cur.split("/").filter(Boolean);
-        const crumbs = [{ name: "/", path: "/" }];
-        let acc = "";
-        parts.forEach((p) => {
-          acc += "/" + p;
-          crumbs.push({ name: p, path: acc });
-        });
-        return crumbs;
-      });
-
-      async function saveSettings() {
-        savingConfig.value = true;
-        try {
-          const res = await postJson("/api/config", {
-            media_dirs: draft.media_dirs.slice(),
-            cloud_restricted_mode: !!draft.cloud_restricted_mode,
-            peer_sync_url: draft.peer_sync_url || "",
-          }, 90000);
-          applyConfig(res.config || res);
-          settingsOpen.value = false;
-          await loadLibrary(false, false);
-          if (view.value === "folders") await browse("");
-          showToast("设置已保存，书库已刷新（共 " + serverCounts.all + " 本）", "success");
-        } catch (err) {
-          showToast("保存设置失败：" + err.message, "error");
-        } finally {
-          savingConfig.value = false;
-        }
-      }
-
-      /* ------------------------------ 全局事件 ------------------------------ */
-      function onDocClick() {
-        if (menuKey.value) menuKey.value = null;
-        if (reader.aaOpen) reader.aaOpen = false;
-      }
-
-      function onKeydown(e) {
-        const tag = (e.target && e.target.tagName) || "";
-        const typing = tag === "INPUT" || tag === "TEXTAREA";
-        if (e.key === "Escape") {
-          if (menuKey.value) { menuKey.value = null; return; }
-          if (reader.aaOpen) { reader.aaOpen = false; return; }
-          if (reader.tocOpen) { reader.tocOpen = false; return; }
-          if (reader.open) { closeReader(); return; }
-          if (settingsOpen.value) { closeSettings(); return; }
-          if (sidebarOpen.value) { sidebarOpen.value = false; }
-          return;
-        }
-        if (reader.open && !typing && !reader.chmWeb) {
-          if (e.key === "ArrowLeft") {
-            e.preventDefault();
-            readerPrevAction(false);
-            return;
-          }
-          if (e.key === "ArrowRight") {
-            e.preventDefault();
-            readerNextAction(false);
-            return;
-          }
-        }
-        if (e.key === "/" && !typing && !settingsOpen.value && !reader.open) {
+      if (reader.open && !typing && !reader.chmWeb) {
+        if (e.key === "ArrowLeft") {
           e.preventDefault();
-          const input = document.getElementById("search-input");
-          if (input) input.focus();
+          readerPrevAction(false);
+          return;
+        }
+        if (e.key === "ArrowRight") {
+          e.preventDefault();
+          readerNextAction(false);
+          return;
         }
       }
+      if (e.key === "/" && !typing && !settingsStore.settingsOpen.value && !reader.open) {
+        e.preventDefault();
+        const input = document.getElementById("search-input");
+        if (input) input.focus();
+      }
+    }
 
-      function onPageHide() {
-        if (!reader.open || isRestoringProgress) return;
-        const payload = buildReaderPayload();
-        if (payload && navigator.sendBeacon) {
-          try {
-            navigator.sendBeacon("/api/state", new Blob([JSON.stringify(payload)], { type: "application/json" }));
-          } catch (_e) { /* ignore */ }
+    function onPageHide() {
+      if (!reader.open || isRestoringProgress) return;
+      const payload = buildReaderPayload();
+      if (payload && navigator.sendBeacon) {
+        try {
+          navigator.sendBeacon("/api/state", new Blob([JSON.stringify(payload)], { type: "application/json" }));
+        } catch (_e) { /* ignore */ }
+      }
+    }
+
+    function onVisibilityChange() {
+      if (document.visibilityState === "hidden") {
+        onPageHide();
+      }
+    }
+
+    async function onPopState(e) {
+      if (ignoreNextPopstate) {
+        ignoreNextPopstate = false;
+        return;
+      }
+      router.setApplyingPopstate(true);
+      try {
+        const st = e.state || router.parseRouteFromHash() || { view: "library", filter: "all" };
+        if (reader.open && !(st && st.readerKey)) {
+          await closeReader({ fromPopstate: true });
+        } else if (!reader.open) {
+          libraryStore.applyRouteState(st);
         }
+      } finally {
+        router.setApplyingPopstate(false);
+      }
+    }
+
+    let pdfResizeTimer = null;
+    function onPdfWindowResize() {
+      viewportWidth.value = window.innerWidth || 1200;
+      if (reader.open && reader.kind === "epub" && epubRenditionInstance) {
+        clearTimeout(epubRelayoutTimer);
+        epubRelayoutTimer = setTimeout(() => {
+          if (reader.open && reader.kind === "epub" && epubRenditionInstance) {
+            relayoutEpubReader(false);
+          }
+        }, 120);
+      }
+      if (!reader.open || reader.kind !== "pdf" || reader.pdfNativeMode || !pdfDocInstance) return;
+      clearTimeout(pdfResizeTimer);
+      pdfResizeTimer = setTimeout(() => {
+        renderPdfPage(reader.current || 1);
+      }, 180);
+    }
+
+    onMounted(() => {
+      let storedMode = null;
+      let stored = null;
+      try {
+        storedMode = localStorage.getItem("rbook.theme");
+        stored = localStorage.getItem("rbook.dark");
+      } catch (_e) { storedMode = null; stored = null; }
+      if (HOME_THEME_MODES.includes(storedMode)) {
+        themeMode.value = storedMode;
+      } else if (stored === "1" || stored === "0") {
+        themeMode.value = stored === "1" ? "dark" : "light";
+      } else {
+        themeMode.value = (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) ? "dark" : "light";
+      }
+      applyHomeTheme(themeMode.value);
+      document.addEventListener("click", onDocClick);
+      document.addEventListener("keydown", onKeydown);
+      document.addEventListener("selectionchange", onDocumentSelectionChange);
+      document.addEventListener("fullscreenchange", onFullscreenChange);
+      document.addEventListener("webkitfullscreenchange", onFullscreenChange);
+      document.addEventListener("visibilitychange", onVisibilityChange);
+      window.addEventListener("pagehide", onPageHide);
+      window.addEventListener("popstate", onPopState);
+      window.addEventListener("resize", onPdfWindowResize);
+      if (window.visualViewport) {
+        window.visualViewport.addEventListener("resize", onPdfWindowResize);
       }
 
-      let pdfResizeTimer = null;
-      function onPdfWindowResize() {
-        if (!reader.open || reader.kind !== "pdf" || reader.pdfNativeMode || !pdfDocInstance) return;
-        clearTimeout(pdfResizeTimer);
-        pdfResizeTimer = setTimeout(() => {
-          renderPdfPage(reader.current || 1);
-        }, 180);
-      }
-
-      onMounted(() => {
-        let stored = null;
-        try { stored = localStorage.getItem("rbook.dark"); } catch (_e) { stored = null; }
-        if (stored === "1" || stored === "0") {
-          isDark.value = stored === "1";
-        } else {
-          isDark.value = !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
-        }
-        applyDark(isDark.value);
-        document.addEventListener("click", onDocClick);
-        document.addEventListener("keydown", onKeydown);
-        document.addEventListener("fullscreenchange", onFullscreenChange);
-        document.addEventListener("webkitfullscreenchange", onFullscreenChange);
-        window.addEventListener("pagehide", onPageHide);
-        window.addEventListener("resize", onPdfWindowResize);
+      libraryStore.syncRoute(true);
+      if (view.value === "folders") {
+        browse(browseData.current_path || "", false).then(() => {
+          loadLibrary(false, false);
+        });
+      } else if (view.value === "notes") {
+        notesStore.loadGlobalNotes();
         loadLibrary(false, false);
-      });
+      } else {
+        loadLibrary(false, false);
+      }
+    });
 
-      onBeforeUnmount(() => {
-        document.removeEventListener("click", onDocClick);
-        document.removeEventListener("keydown", onKeydown);
-        document.removeEventListener("fullscreenchange", onFullscreenChange);
-        document.removeEventListener("webkitfullscreenchange", onFullscreenChange);
-        window.removeEventListener("pagehide", onPageHide);
-        window.removeEventListener("resize", onPdfWindowResize);
-        clearTimeout(pdfResizeTimer);
-        if (sentinelObserver) {
-          sentinelObserver.disconnect();
-          sentinelObserver = null;
-        }
-        clearInterval(scanPollTimer);
-        clearTimeout(readerSaveTimer);
-        clearTimeout(resumeBannerTimer);
-        clearTimeout(searchDebounceTimer);
-        destroyNativeInstances();
-      });
+    onBeforeUnmount(() => {
+      document.removeEventListener("click", onDocClick);
+      document.removeEventListener("keydown", onKeydown);
+      document.removeEventListener("selectionchange", onDocumentSelectionChange);
+      document.removeEventListener("fullscreenchange", onFullscreenChange);
+      document.removeEventListener("webkitfullscreenchange", onFullscreenChange);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("popstate", onPopState);
+      window.removeEventListener("resize", onPdfWindowResize);
+      if (window.visualViewport) {
+        window.visualViewport.removeEventListener("resize", onPdfWindowResize);
+      }
+      if (epubStageResizeObserver) epubStageResizeObserver.disconnect();
+      clearTimeout(pdfResizeTimer);
+      clearTimeout(epubLocationsTimer);
+      clearTimeout(epubRelayoutTimer);
+      clearTimeout(epubTypoTimer);
+      clearTimeout(epubTransformResetTimer);
+      clearTimeout(epubOverlayClearSelTimer);
+      clearEpubOverlayLongPress();
+      clearTimeout(selectionSyncTimer);
+      clearTimeout(readerSaveTimer);
+      clearTimeout(resumeBannerTimer);
+      libraryStore.cleanupTimers();
+      notesStore.cleanupTimers();
+      destroyNativeInstances();
+    });
 
-      return {
-        books, collections, config, scanStatus, loading, loadingMore,
-        pagination, libraryContentEl, loadMoreSentinelEl,
-        view, activeFilter, searchQuery, browseRoot, browseData,
-        coverFailed, menuKey, sidebarOpen, isDark, syncing,
-        settingsOpen, savingConfig, draft, explorerOpen, explorerLoading, explorer,
-        importOpen, importText, toast, libraryNav,
-        filterCounts, visibleBooks, visibleDirs, pageTitle, pageSubtitle,
-        explorerShortcuts, hostCrumbs,
-        coverTheme, shortTitle, sealChar, isNew, progressLabel,
-        refreshLibrary, loadNextPage, onLibraryScroll, selectFilter, browse, openFolders, openContainingFolder,
-        toggleMenu, setStatus, openBook, toggleDark, triggerSync, syncNowFromSettings,
-        exportProgress, importProgress, openSettings, closeSettings, removeMediaDir,
-        pickDir, loadHostDir, openExplorer, shortcutLabel, saveSettings,
-        readerThemes, readerFonts, readerWidthOptions, prefs, reader, readerScrollEl,
-        isPaged,
-        onReaderTouchStart, onReaderTouchEnd, onReaderTouchCancel,
-        onStageSwipeStart, onStageSwipeMove, onStageSwipeEnd, onEpubTap,
-        readerStyle, readerParagraphs, filteredChapters, filteredMdToc,
-        filteredEpubToc, filteredPdfToc, tocTotalCount, tocFilteredCount,
-        isPdfNightInverted, readerSubtitle,
-        sortedBookmarks, currentPositionBookmark, toggleCurrentBookmark, removeBookmark,
-        jumpToBookmark, formatBookmarkTime, openDrawerTab,
-        adjustFontSize, onReaderScroll, retryReader, goChapter, prevChapter, nextChapter,
-        scrollToHeading, toggleToc, toggleFullscreen, closeReader, onReaderStageTap,
-        epubPrevPage, epubNextPage, goEpubHref, setEpubSpread, toggleEpubSpread,
-        goPdfPage, jumpPdfPageInput, pdfPrevPage, pdfNextPage, adjustPdfZoom,
-        togglePdfInvert, togglePdfNativeMode,
-        chmFrameEl, toggleChmWeb, chmNavigate, chmGoHome, chmGoBack, onChmFrameLoad, filteredChmToc,
-      };
-    },
-  }).mount("#app");
-})();
+    return {
+      books, recentBooks, collections, config, scanStatus, folderRefreshing, loading, loadingMore,
+      pagination, serverCounts, libraryContentEl, loadMoreSentinelEl,
+      view, activeFilter, sortBy, sortOptions, searchQuery, browseRoot, browseData,
+      coverFailed, menuKey, sidebarOpen, isDark, themeMode,
+      toast, libraryNav,
+      filterCounts, visibleBooks, visibleDirs, pageTitle, pageSubtitle, showContinueReading,
+      coverTheme, shortTitle, sealChar, isNew, progressLabel,
+      refreshLibrary, refreshCurrentFolder, loadNextPage, onLibraryScroll, selectFilter, changeSort,
+      browse, loadMoreBrowse, openFolders, openContainingFolder, openNotesView,
+      toggleMenu, setStatus, toggleFavorite, openBook, toggleDark,
+      syncing: settingsStore.syncing,
+      settingsOpen: settingsStore.settingsOpen,
+      savingConfig: settingsStore.savingConfig,
+      draft: settingsStore.draft,
+      explorerOpen: settingsStore.explorerOpen,
+      explorerTarget: settingsStore.explorerTarget,
+      explorerLoading: settingsStore.explorerLoading,
+      explorer: settingsStore.explorer,
+      importOpen: settingsStore.importOpen,
+      importText: settingsStore.importText,
+      explorerShortcuts: settingsStore.explorerShortcuts,
+      hostCrumbs: settingsStore.hostCrumbs,
+      triggerSync: settingsStore.triggerSync,
+      syncNowFromSettings: settingsStore.syncNowFromSettings,
+      exportProgress: settingsStore.exportProgress,
+      importProgress: settingsStore.importProgress,
+      openSettings: settingsStore.openSettings,
+      closeSettings: settingsStore.closeSettings,
+      removeMediaDir: settingsStore.removeMediaDir,
+      resetDefaultNotesDir: settingsStore.resetDefaultNotesDir,
+      pickDir: settingsStore.pickDir,
+      loadHostDir: settingsStore.loadHostDir,
+      openExplorer: settingsStore.openExplorer,
+      shortcutLabel: settingsStore.shortcutLabel,
+      saveSettings: settingsStore.saveSettings,
+      notesLoading: notesStore.notesLoading,
+      notesQuery: notesStore.notesQuery,
+      notesOnlyFlag: notesStore.notesOnlyFlag,
+      notesBooks: notesStore.notesBooks,
+      notesTotalBooks: notesStore.notesTotalBooks,
+      notesTotalAnnotations: notesStore.notesTotalAnnotations,
+      notesTotalWithNotes: notesStore.notesTotalWithNotes,
+      notesDirPath: notesStore.notesDirPath,
+      loadGlobalNotes: notesStore.loadGlobalNotes,
+      openNoteInReader: notesStore.openNoteInReader,
+      downloadBookNotesMd: notesStore.downloadBookNotesMd,
+      deleteGlobalAnnotation: notesStore.deleteGlobalAnnotation,
+      readerThemes, readerFonts, readerWidthOptions, annotationColors, prefs, reader, readerScrollEl, epubStageEl, epubOverlayEl, epubTouchMode, noteTextareaEl,
+      readerThemeKey, readerThemeObj, pickReaderTheme, toggleChmInvert,
+      isPaged, viewportWidth, epubCanSpread, isTwoPageMode,
+      onReaderTouchStart, onReaderTouchEnd, onReaderTouchCancel,
+      onStageSwipeStart, onStageSwipeMove, onStageSwipeEnd, onStageSwipeCancel, onEpubTap, onEpubStageClick,
+      onEpubOverlayTouchStart, onEpubOverlayTouchEnd, onEpubOverlayTouchCancel, onEpubOverlayClick,
+      readerStyle, readerParagraphs, filteredChapters, filteredMdToc,
+      filteredEpubToc, filteredPdfToc, tocTotalCount, tocFilteredCount,
+      isPdfNightInverted, readerSubtitle,
+      sortedBookmarks, currentPositionBookmark, toggleCurrentBookmark, removeBookmark,
+      jumpToBookmark, formatBookmarkTime, openDrawerTab,
+      annoUi, canAnnotateCurrentBook, hasPendingSelection, activeAnnoObj, activeAnnoColor,
+      notesOnlyCount, filteredAnnotations, annotationColorLabel, copyTextToClipboard,
+      onHighlightBtnClick, onNoteBtnClick, openNoteEditorFromBar, openNoteEditorForExisting,
+      pickAnnotationColor, saveNoteEditor, removeAnnotation, deleteActiveAnnotation,
+      deleteEditingAnnotation, copyActiveText, closeAnnoBar, closeNoteEditor, requestCloseNoteEditor,
+      renderAnnotatedParagraph, jumpToAnnotation,
+      adjustFontSize, onReaderScroll, retryReader, goChapter, prevChapter, nextChapter,
+      scrollToHeading, toggleToc, toggleFullscreen, closeReader, onReaderStageTap,
+      epubPrevPage, epubNextPage, goEpubHref, isEpubTocActive, setEpubSpread, toggleEpubSpread,
+      goPdfPage, jumpPdfPageInput, pdfPrevPage, pdfNextPage, adjustPdfZoom,
+      togglePdfInvert, togglePdfNativeMode,
+      chmFrameEl, toggleChmWeb, chmNavigate, chmGoHome, chmGoBack, onChmFrameLoad, filteredChmToc,
+    };
+  },
+}).mount("#app");

@@ -3,17 +3,42 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="R-Book">
   <meta name="theme-color" content="#f5f5f7">
   <title>R-Book · Library</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=20261116tap">
-  <script src="https://unpkg.com/vue@3.4.38/dist/vue.global.prod.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/epubjs@0.3.93/dist/epub.min.js"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+  <link rel="icon" href="/static/img/favicon.ico?v=20261123" sizes="any">
+  <link rel="icon" type="image/png" sizes="32x32" href="/static/img/favicon-32.png?v=20261123">
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/img/icon-192.png?v=20261123">
+  <link rel="apple-touch-icon" sizes="180x180" href="/static/img/apple-touch-icon.png?v=20261123">
+  <link rel="manifest" href="/static/manifest.json?v=20261123">
+  <link rel="stylesheet" href="/static/css/style.css?v=20261207e">
+  <script>
+    /* 首帧前同步主页主题，避免刷新时先闪白再变黑 */
+    (function () {
+      try {
+        var m = localStorage.getItem("rbook.theme");
+        if (!m) { var d = localStorage.getItem("rbook.dark"); m = d === "1" ? "dark" : (d === "0" ? "light" : ""); }
+        if (!m && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) m = "dark";
+        var r = document.documentElement;
+        if (m === "dark" || m === "oled") r.classList.add("dark");
+        if (m === "oled") r.classList.add("oled");
+        var c = { light: "#f5f5f7", dark: "#1c1c1e", oled: "#000000" }[m || "light"] || "#f5f5f7";
+        r.style.backgroundColor = c;
+        r.style.colorScheme = (m === "dark" || m === "oled") ? "dark" : "light";
+        document.querySelector('meta[name="theme-color"]').setAttribute("content", c);
+      } catch (e) {}
+    })();
+  </script>
+  <script src="/static/vendor/vue.global.prod.js?v=20261207"></script>
+  <script src="/static/vendor/marked.min.js?v=20261207"></script>
+  <script src="/static/vendor/purify.min.js?v=20261207"></script>
+  <script src="/static/vendor/highlight.min.js?v=20261207"></script>
+  <script src="/static/vendor/jszip.min.js?v=20261207"></script>
+  <script src="/static/vendor/epub.min.js?v=20261207"></script>
+  <script src="/static/vendor/pdfjs/pdf.min.js?v=20261207"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -43,6 +68,13 @@
               <span class="nav-label">Folders</span>
             </button>
           </li>
+          <li>
+            <button class="nav-item" :class="{ active: view === 'notes' }" @click="openNotesView">
+              <span class="nav-icon">🖍️</span>
+              <span class="nav-label">Notes</span>
+              <span class="nav-count" v-if="serverCounts.noted_books > 0">{{ serverCounts.noted_books }}</span>
+            </button>
+          </li>
         </ul>
 
         <div class="nav-group-title">My Collections</div>
@@ -61,7 +93,7 @@
         <div class="user-row">
           <div class="avatar">RB</div>
           <div class="user-name">Rric Brook</div>
-          <button class="icon-btn" :title="isDark ? '切换浅色' : '切换深色'" @click="toggleDark">{{ isDark ? '☀️' : '🌙' }}</button>
+          <button class="icon-btn theme-cycle-btn" :title="themeMode === 'light' ? '切换深色' : (themeMode === 'dark' ? '切换墨（OLED 纯黑）' : '切换浅色')" @click="toggleDark">{{ themeMode === 'light' ? '🌙' : (themeMode === 'dark' ? '🌑' : '☀️') }}</button>
         </div>
         <div class="footer-actions">
           <button class="footer-btn" @click="openSettings">⚙️ 设置 (Settings)</button>
@@ -79,29 +111,125 @@
           <span class="topbar-sub">{{ pageSubtitle }}</span>
         </div>
         <div class="topbar-actions">
+          <select v-if="view === 'library'" class="sort-select" :value="sortBy" @change="changeSort($event.target.value)" aria-label="排序方式" title="排序方式">
+            <option v-for="opt in sortOptions" :key="opt.key" :value="opt.key">{{ opt.label }}</option>
+          </select>
           <span class="scan-pill" v-if="scanStatus.scanning">扫描中 · {{ scanStatus.found_books }} 本</span>
           <span class="mode-pill" :class="config.cloud_restricted_mode ? 'mode-cloud' : 'mode-local'" @click="openSettings">
             {{ config.cloud_restricted_mode ? '☁️ 云盘受限' : '⚡ 本地满血' }}
           </span>
-          <button class="icon-btn" title="手动重新扫描并刷新书库" :disabled="loading" @click="refreshLibrary">⟳</button>
+          <button class="icon-btn" title="后台全库重新扫描并刷新索引" :disabled="loading" @click="refreshLibrary">⟳</button>
         </div>
       </header>
 
       <!-- 实时目录面包屑 -->
       <div class="breadcrumbs" v-if="view === 'folders'">
-        <template v-for="(crumb, idx) in browseData.breadcrumbs" :key="crumb.path + idx">
-          <span class="crumb-sep" v-if="idx > 0">›</span>
-          <button class="crumb" :class="{ current: idx === browseData.breadcrumbs.length - 1 }" @click="browse(crumb.path)">{{ crumb.name }}</button>
-        </template>
+        <div class="breadcrumbs-trail">
+          <template v-for="(crumb, idx) in browseData.breadcrumbs" :key="crumb.path + idx">
+            <span class="crumb-sep" v-if="idx > 0">›</span>
+            <button class="crumb" :class="{ current: idx === browseData.breadcrumbs.length - 1 }" @click="browse(crumb.path)">{{ crumb.name }}</button>
+          </template>
+        </div>
+        <button
+          class="folder-refresh-btn"
+          :disabled="folderRefreshing || scanStatus.scanning"
+          @click="refreshCurrentFolder"
+          :title="browseData.current_path ? '从云盘/本地重新扫描当前目录及子目录并立即更新书库索引' : '扫描根目录分类与直属文件并更新书库索引'">
+          <span class="folder-refresh-icon" :class="{ spinning: folderRefreshing }">⟳</span>
+          <span>{{ folderRefreshing ? '同步中…' : (browseData.current_path ? '刷新当前目录' : '刷新根目录') }}</span>
+        </button>
       </div>
 
       <section class="content" ref="libraryContentEl" @scroll.passive="onLibraryScroll">
+        <!-- 全局笔记中心视图 -->
+        <div class="notes-center" v-if="view === 'notes'">
+          <div class="notes-center-toolbar">
+            <input class="text-input notes-center-search" type="search" v-model="notesQuery" placeholder="搜索全书库摘录原文、笔记内容或书名…">
+            <div class="notes-filter-seg compact">
+              <button :class="{ active: !notesOnlyFlag }" @click="notesOnlyFlag = false">全部标记</button>
+              <button :class="{ active: notesOnlyFlag }" @click="notesOnlyFlag = true">仅含笔记</button>
+            </div>
+            <button class="secondary-btn small" :disabled="notesLoading" @click="loadGlobalNotes">刷新</button>
+          </div>
+          <div class="notes-center-meta">
+            <span>共 <strong>{{ notesTotalBooks }}</strong> 本书 · <strong>{{ notesTotalAnnotations }}</strong> 条标记（其中 <strong>{{ notesTotalWithNotes }}</strong> 条含笔记）</span>
+            <span class="notes-dir-hint" v-if="notesDirPath" :title="notesDirPath">目录：<code>{{ notesDirPath }}</code></span>
+          </div>
+
+          <div class="loading-state" v-if="notesLoading && notesBooks.length === 0">
+            <div class="spinner"></div>
+            <span>正在加载全部笔记…</span>
+          </div>
+
+          <div class="notes-books-list" v-else-if="notesBooks.length > 0">
+            <article class="notes-book-card" v-for="bg in notesBooks" :key="bg.rel_key">
+              <header class="notes-book-head">
+                <div class="notes-book-title-wrap">
+                  <span class="notes-book-ext">{{ (bg.ext || 'TXT').toUpperCase() }}</span>
+                  <h3 class="notes-book-title" :title="bg.rel_key">{{ bg.book_title }}</h3>
+                </div>
+                <div class="notes-book-actions">
+                  <span class="notes-book-stats">{{ bg.annotation_count }} 条标记<template v-if="bg.note_count > 0"> · {{ bg.note_count }} 笔记</template></span>
+                  <button class="secondary-btn small" @click="downloadBookNotesMd(bg)" title="下载本书 Markdown 笔记">⬇️ 导出 .md</button>
+                </div>
+              </header>
+              <div class="notes-items-list">
+                <div
+                  class="notes-item-row"
+                  v-for="item in bg.annotations"
+                  :key="bg.rel_key + ':' + item.id"
+                  :class="'note-card-c-' + (item.color || 'red')"
+                  @click="openNoteInReader(bg, item)">
+                  <div class="bm-card-top">
+                    <span class="note-color-pill" :class="'dot-' + (item.color || 'red')"></span>
+                    <span class="bm-badge">{{ item.label || annotationColorLabel(item.color) }}</span>
+                    <span class="bm-progress" v-if="item.progress !== undefined">{{ Math.round(item.progress) }}%</span>
+                    <button class="bm-del-btn" title="复制摘录" @click.stop="copyTextToClipboard(item.quote)">📋</button>
+                    <button class="bm-del-btn" title="删除此条" @click.stop="deleteGlobalAnnotation(bg, item)">✕</button>
+                  </div>
+                  <div class="note-card-quote" v-if="item.quote">{{ item.quote }}</div>
+                  <div class="note-card-body" v-if="item.note">{{ item.note }}</div>
+                  <div class="bm-time">{{ formatBookmarkTime(item.updated_at || item.created_at) }}</div>
+                </div>
+              </div>
+            </article>
+          </div>
+
+          <div class="empty-state" v-else>
+            <div class="empty-icon">📝</div>
+            <div class="empty-title">{{ notesQuery ? '没有匹配的笔记' : '还没有任何标记与笔记' }}</div>
+            <div class="empty-sub">在阅读器中选中任意文字，点击顶部「标记」或「笔记」即可保存，并自动生成同名 Markdown 文件。</div>
+          </div>
+        </div>
+
+        <template v-else>
         <div class="loading-state" v-if="loading && visibleBooks.length === 0 && visibleDirs.length === 0">
           <div class="spinner"></div>
           <span>正在载入资料库…</span>
         </div>
 
         <template v-else-if="visibleBooks.length > 0 || visibleDirs.length > 0">
+          <!-- 继续阅读快捷条 -->
+          <div class="continue-section" v-if="showContinueReading">
+            <div class="continue-head">
+              <span class="continue-title">继续阅读</span>
+              <span class="continue-sub">最近读过的书籍</span>
+            </div>
+            <div class="continue-strip">
+              <button class="continue-card" v-for="rb in recentBooks" :key="'rb:' + rb.rel_key" @click="openBook(rb)">
+                <div class="continue-thumb" :class="'cover-' + coverTheme(rb)">
+                  <img v-if="rb.has_cover && !coverFailed[rb.rel_key]" :src="rb.cover_url" loading="lazy" :alt="rb.title" @error="coverFailed[rb.rel_key] = true">
+                  <span v-else class="continue-thumb-char">{{ sealChar(rb) }}</span>
+                </div>
+                <div class="continue-info">
+                  <div class="continue-name" :title="rb.title">{{ rb.title }}</div>
+                  <div class="continue-meta">{{ rb.format }} · {{ progressLabel(rb) }}</div>
+                  <div class="continue-bar"><i :style="{ width: Math.max(4, Math.round(rb.progress || 0)) + '%' }"></i></div>
+                </div>
+              </button>
+            </div>
+          </div>
+
           <div class="book-grid">
             <!-- 文件夹卡片 -->
             <article class="folder-card" v-for="dir in visibleDirs" :key="'dir:' + dir.path" @click="browse(dir.path)">
@@ -113,7 +241,7 @@
             </article>
 
             <!-- 书籍卡片 -->
-            <article class="book-card" v-for="book in visibleBooks" :key="book.rel_key" @click="openBook(book)">
+            <article class="book-card" v-for="(book, idx) in visibleBooks" :key="book.rel_key" :class="{ 'menu-open': menuKey === book.rel_key, 'left-edge': idx % 2 === 0 }" @click="openBook(book)">
               <div class="book-cover" :class="'cover-' + coverTheme(book)">
                 <img v-if="book.has_cover && !coverFailed[book.rel_key]" class="real-cover" :src="book.cover_url" loading="lazy" :alt="book.title" @error="coverFailed[book.rel_key] = true">
                 <div v-else class="faux-cover">
@@ -142,9 +270,19 @@
                     <div class="eng-footer">{{ book.category }}</div>
                   </template>
                 </div>
-                <!-- 封面右上角书签数量小角标 -->
+                <!-- 封面左上角喜欢收藏角标（可点击快速切换） -->
+                <button
+                  v-if="book.favorite"
+                  class="cover-fav-badge"
+                  @click.stop="toggleFavorite(book)"
+                  title="取消喜欢"
+                  aria-label="已喜欢">♥</button>
+                <!-- 封面右上角书签与笔记数量小角标 -->
                 <span class="cover-bookmark-ribbon" v-if="book.bookmarks && book.bookmarks.length > 0" :title="book.bookmarks.length + ' 个书签'">
                   🔖 {{ book.bookmarks.length }}
+                </span>
+                <span class="cover-note-ribbon" v-if="book.annotation_count > 0" :class="{ 'with-bm': book.bookmarks && book.bookmarks.length > 0 }" :title="book.annotation_count + ' 条标记与笔记'">
+                  🖍 {{ book.annotation_count }}
                 </span>
               </div>
 
@@ -160,6 +298,8 @@
                   <button class="more-btn" @click.stop="toggleMenu(book)" aria-label="更多">•••</button>
                 </span>
                 <div class="book-menu" v-if="menuKey === book.rel_key" @click.stop>
+                  <button @click="toggleFavorite(book)">{{ book.favorite ? '♡ 取消喜欢 (Favorites)' : '♥ 设为喜欢 (Favorites)' }}</button>
+                  <div class="book-menu-sep"></div>
                   <button @click="setStatus(book, 'want')">📌 加入 Want to Read</button>
                   <button @click="setStatus(book, 'finished')">✅ 标记为 Finished</button>
                   <button @click="setStatus(book, 'new')">✨ 重置为 NEW</button>
@@ -171,40 +311,61 @@
           </div>
 
           <!-- 2 万册大书库滚动懒加载哨兵与“加载更多”控制区 -->
-          <div class="load-more-zone" ref="loadMoreSentinelEl" v-if="view === 'library'">
+          <div class="load-more-zone" ref="loadMoreSentinelEl" v-if="view === 'library' || (view === 'folders' && browseData.hasMore)">
             <button
-              v-if="pagination.hasMore"
+              v-if="view === 'library' && pagination.hasMore"
               class="load-more-btn"
               :disabled="loadingMore"
               @click="loadNextPage">
               <span class="spinner small" v-if="loadingMore"></span>
               <span>{{ loadingMore ? '正在加载更多书籍…' : ('加载更多 (' + visibleBooks.length + ' / ' + pagination.total + ' 本)') }}</span>
             </button>
-            <div v-else-if="pagination.total > pagination.pageSize" class="load-more-end">
+            <button
+              v-else-if="view === 'folders' && browseData.hasMore"
+              class="load-more-btn"
+              :disabled="browseData.loadingMore"
+              @click="loadMoreBrowse">
+              <span class="spinner small" v-if="browseData.loadingMore"></span>
+              <span>{{ browseData.loadingMore ? '正在加载更多书籍…' : ('加载更多 (' + visibleBooks.length + ' / ' + browseData.total + ' 本)') }}</span>
+            </button>
+            <div v-else-if="view === 'library' && pagination.total > pagination.pageSize" class="load-more-end">
               已加载全部 {{ pagination.total }} 本藏书
             </div>
           </div>
         </template>
 
         <div class="empty-state" v-else>
-          <div class="empty-icon">📚</div>
-          <div class="empty-title">{{ searchQuery ? '没有匹配的书籍' : '这里还没有书' }}</div>
-          <div class="empty-sub">在「⚙️ 设置」中从服务器添加媒体文件夹后刷新书库。</div>
+          <div class="empty-icon">{{ activeFilter === 'favorites' && !searchQuery ? '♥' : '📚' }}</div>
+          <div class="empty-title">{{ searchQuery ? '没有匹配的书籍' : (activeFilter === 'favorites' ? 'Favorites 还没有书籍' : '这里还没有书') }}</div>
+          <div class="empty-sub">
+            <template v-if="activeFilter === 'favorites' && !searchQuery">在「All」书库或目录的书籍右下角 ••• 点「设为喜欢」，或在阅读器顶栏点 ♥ 即可收藏到这里。</template>
+            <template v-else-if="searchQuery && activeFilter !== 'all'">当前仅在「{{ pageTitle }}」分类中搜索，可试试在全部书库检索。</template>
+            <template v-else>在「⚙️ 设置」中从服务器添加媒体文件夹后刷新书库。</template>
+          </div>
+          <div class="empty-actions" v-if="(activeFilter === 'favorites' && !searchQuery) || (searchQuery && activeFilter !== 'all')">
+            <button class="primary-btn" @click="selectFilter('all')">
+              {{ searchQuery ? '在 All 全部书库中搜索' : '浏览 All 全部书库' }}
+            </button>
+          </div>
         </div>
+        </template>
       </section>
     </main>
   </div>
 
   <!-- ===================== Apple Books Zen Reader 沉浸式阅读器 ===================== -->
   <transition name="reader-zoom">
-    <div class="reader" v-if="reader.open" :class="['reader-theme-' + prefs.theme, 'reader-font-' + prefs.font]" :style="readerStyle">
+    <div class="reader" v-if="reader.open" :class="['reader-theme-' + readerThemeKey, 'reader-font-' + prefs.font, { 'reader-dark': readerThemeObj.dark, 'reader-oled': readerThemeObj.tint }]" :style="readerStyle">
       <!-- 顶部悬浮毛玻璃工具栏 -->
       <header class="reader-toolbar" :class="{ 'toolbar-hidden': !reader.toolbarVisible }" @click.stop>
         <div class="rt-side rt-left">
           <button class="rt-btn" @click="closeReader" title="返回书架">‹ 书架</button>
-          <button class="rt-btn" :class="{ active: reader.tocOpen && reader.drawerTab === 'toc' }" @click.stop="openDrawerTab('toc')" title="目录与书签">☰</button>
+          <button class="rt-btn" :class="{ active: reader.tocOpen && reader.drawerTab === 'toc' }" @click.stop="openDrawerTab('toc')" title="目录、书签与笔记">☰</button>
           <button class="rt-btn" :class="{ active: reader.tocOpen && reader.drawerTab === 'bookmarks' }" @click.stop="openDrawerTab('bookmarks')" title="查看本书书签列表" v-if="reader.bookmarks.length > 0">
             🔖 {{ reader.bookmarks.length }}
+          </button>
+          <button class="rt-btn rt-notes-count-btn" :class="{ active: reader.tocOpen && reader.drawerTab === 'notes' }" @click.stop="openDrawerTab('notes')" title="查看本书标记与笔记" v-if="reader.annotations.length > 0">
+            🖍 {{ reader.annotations.length }}
           </button>
         </div>
         <div class="rt-center">
@@ -212,8 +373,8 @@
           <div class="rt-sub">{{ readerSubtitle }}</div>
         </div>
         <div class="rt-side rt-right">
-          <template v-if="reader.kind === 'epub'">
-            <button class="rt-btn" @click="toggleEpubSpread" :title="prefs.epubSpread === 'auto' ? '切换单页模式' : '切换双页并排'">
+          <template v-if="!reader.chmWeb && viewportWidth >= 860 && (reader.kind === 'epub' || (reader.kind === 'pdf' && !reader.pdfNativeMode) || isPaged)">
+            <button class="rt-btn rt-spread-btn" @click="toggleEpubSpread" :title="prefs.epubSpread === 'auto' ? '切换单页模式' : '切换双页并排'">
               {{ prefs.epubSpread === 'auto' ? '📖 双页' : '📄 单页' }}
             </button>
           </template>
@@ -231,12 +392,32 @@
             <template v-if="reader.chmWeb">
               <button class="rt-btn" @click="chmGoBack" :disabled="!reader.chmCanBack" title="后退到上一个网页">‹<span class="rt-label"> 后退</span></button>
               <button class="rt-btn" @click="chmGoHome" title="回到 CHM 主页">🏠<span class="rt-label"> 主页</span></button>
+              <button class="rt-btn" v-if="readerThemeObj.dark" :class="{ active: reader.chmInvert }" @click="toggleChmInvert"
+                :title="reader.chmInvert ? '切换为染色模式（注入主题配色）' : '切换为反色模式（适合白底图片页面）'">◐<span class="rt-label">{{ reader.chmInvert ? ' 反色' : ' 染色' }}</span></button>
             </template>
             <button class="rt-btn" :class="{ active: reader.chmWeb }" @click="toggleChmWeb"
               :title="reader.chmWeb ? '切换为纯文本排版阅读' : '以原版网页方式浏览（含图片导航主页）'">
               {{ reader.chmWeb ? '📄' : (reader.chmLoading && !reader.chmInfo ? '⏳' : '🌐') }}<span class="rt-label">{{ reader.chmWeb ? ' 纯文本' : ' 原版网页' }}</span>
             </button>
           </template>
+          <!-- 阅读器顶栏一键喜欢收藏按钮（与阅读进度/欲读互不干扰） -->
+          <button
+            v-if="reader.book"
+            class="rt-btn rt-fav-btn"
+            :class="{ 'is-favorited': !!reader.book.favorite }"
+            @click.stop="toggleFavorite(reader.book)"
+            :title="reader.book.favorite ? '从 Favorites 移除' : '加入 Favorites 喜欢'"
+            aria-label="喜欢">
+            <svg viewBox="0 0 24 24" class="fav-svg" aria-hidden="true">
+              <path
+                d="M12 20.5s-7.5-4.7-9.6-9.1C.9 8.2 2.7 4.5 6.4 4.1c2.1-.2 4.1.9 5.6 2.8 1.5-1.9 3.5-3 5.6-2.8 3.7.4 5.5 4.1 4 7.3-2.1 4.4-9.6 9.1-9.6 9.1z"
+                :fill="reader.book.favorite ? 'currentColor' : 'none'"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
           <!-- Apple Books 级一键添加/移除书签按钮（已加书签高亮为苹果红实心） -->
           <button
             v-if="!reader.chmWeb"
@@ -255,10 +436,117 @@
               />
             </svg>
           </button>
-          <button class="rt-btn rt-aa" v-if="!reader.chmWeb" :class="{ active: reader.aaOpen }" @click.stop="reader.aaOpen = !reader.aaOpen" title="排版">Aa</button>
+          <!-- 划重点「标记」与「笔记」按钮（位于书签旁；选中文字后顶栏自动出现，手动点击再执行/展开面板） -->
+          <template v-if="canAnnotateCurrentBook">
+            <button
+              class="rt-btn rt-anno-btn rt-highlight-btn"
+              :class="{ active: annoUi.barOpen, 'has-sel': hasPendingSelection }"
+              @mousedown.prevent
+              @click.stop="onHighlightBtnClick"
+              title="标记选中文字（默认红色，点击可切换颜色与复制）"
+              aria-label="标记">
+              <span class="anno-btn-dot" :class="'dot-' + prefs.highlightColor">
+                <span v-if="prefs.highlightColor === 'underline'" class="dot-u">U</span>
+              </span>
+              <span class="rt-label">标记</span>
+            </button>
+            <button
+              class="rt-btn rt-anno-btn rt-note-btn"
+              :class="{ active: annoUi.editorOpen, 'has-sel': hasPendingSelection }"
+              @mousedown.prevent
+              @click.stop="onNoteBtnClick"
+              title="为选中文字添加笔记并标色"
+              aria-label="笔记">
+              <svg viewBox="0 0 24 24" class="note-svg" aria-hidden="true">
+                <path d="M4 19.5V5.5A2 2 0 0 1 6 3.5h9.5L20 8v11.5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+                <path d="M14.5 3.5V8.5H19.5M8 12.5h8M8 16h5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+              <span class="rt-label">笔记</span>
+            </button>
+          </template>
+          <button class="rt-btn rt-aa" :class="{ active: reader.aaOpen }" @click.stop="reader.aaOpen = !reader.aaOpen" title="主题与排版">Aa</button>
           <button class="rt-btn" @click="toggleFullscreen" :title="reader.isFullscreen ? '退出全屏' : '全屏'">{{ reader.isFullscreen ? '⤡' : '⤢' }}</button>
         </div>
       </header>
+
+      <!-- 顶栏下方「标记颜色与操作条」（仅在用户主动点「标记」或点中已有高亮后展开，绝不自动弹出） -->
+      <transition name="anno-bar-fade">
+        <div class="anno-bar" v-if="annoUi.barOpen && canAnnotateCurrentBook" @mousedown.prevent @click.stop>
+          <div class="anno-bar-main">
+            <div class="anno-color-row" role="group" aria-label="选择标记颜色">
+              <button
+                v-for="c in annotationColors"
+                :key="c.key"
+                class="anno-swatch"
+                :class="['swatch-c-' + c.key, { active: activeAnnoColor === c.key }]"
+                :title="c.label"
+                :aria-label="c.label"
+                @click="pickAnnotationColor(c.key)">
+                <span v-if="c.key === 'underline'" class="swatch-u">U</span>
+              </button>
+            </div>
+            <div class="anno-bar-sep"></div>
+            <div class="anno-bar-actions">
+              <button class="anno-act-btn" @click="openNoteEditorFromBar" :title="activeAnnoObj && activeAnnoObj.note ? '编辑笔记' : '添加笔记'">
+                <span>📝</span><span>{{ activeAnnoObj && activeAnnoObj.note ? '编辑笔记' : '笔记' }}</span>
+              </button>
+              <button class="anno-act-btn" @click="copyActiveText" title="复制选中文字">
+                <span>📋</span><span>复制</span>
+              </button>
+              <button class="anno-act-btn danger" v-if="activeAnnoObj" @click="deleteActiveAnnotation" title="移除此条标记与笔记">
+                <span>🗑</span><span>删除</span>
+              </button>
+              <button class="anno-act-close" @click="closeAnnoBar" title="收起" aria-label="收起">✕</button>
+            </div>
+          </div>
+          <div class="anno-bar-note-preview" v-if="activeAnnoObj && activeAnnoObj.note" @click="openNoteEditorFromBar" title="点击编辑笔记">
+            <span class="anno-note-tag">笔记</span>
+            <span class="anno-note-text">{{ activeAnnoObj.note }}</span>
+          </div>
+          <div class="anno-bar-hint" v-else-if="!activeAnnoObj && !hasPendingSelection">
+            已选择默认标记颜色：{{ annotationColorLabel(prefs.highlightColor) }}（选中正文文字后点击顶栏「标记」或「笔记」即可应用）
+          </div>
+        </div>
+      </transition>
+
+      <!-- 笔记编辑弹窗（悬浮卡片，不打乱分页排版） -->
+      <div class="note-editor-backdrop" v-if="annoUi.editorOpen" @click.self="requestCloseNoteEditor">
+        <div class="note-editor-card" @click.stop role="dialog" aria-modal="true" aria-label="笔记编辑">
+          <div class="note-editor-head">
+            <div class="note-editor-title">{{ annoUi.editingId ? '编辑笔记' : '添加笔记' }}</div>
+            <div class="anno-color-row compact">
+              <button
+                v-for="c in annotationColors"
+                :key="'ne-' + c.key"
+                class="anno-swatch small"
+                :class="['swatch-c-' + c.key, { active: annoUi.draftColor === c.key }]"
+                :title="c.label"
+                @click="annoUi.draftColor = c.key">
+                <span v-if="c.key === 'underline'" class="swatch-u">U</span>
+              </button>
+            </div>
+            <button class="anno-act-btn compact" v-if="annoUi.draftQuote" @click="copyTextToClipboard(annoUi.draftQuote)" title="复制原文">📋 复制</button>
+            <button class="anno-act-close" @click="requestCloseNoteEditor" aria-label="关闭">✕</button>
+          </div>
+          <div class="note-editor-quote" :class="'quote-c-' + annoUi.draftColor" v-if="annoUi.draftQuote">
+            {{ annoUi.draftQuote }}
+          </div>
+          <textarea
+            ref="noteTextareaEl"
+            class="note-editor-textarea"
+            v-model="annoUi.draftNote"
+            placeholder="写下你的想法、摘录总结或批注…（Ctrl/⌘ + Enter 快捷保存）"
+            rows="5"
+            @keydown.ctrl.enter.prevent="saveNoteEditor"
+            @keydown.meta.enter.prevent="saveNoteEditor"></textarea>
+          <div class="note-editor-foot">
+            <button class="note-del-btn" v-if="annoUi.editingId" @click="deleteEditingAnnotation">🗑 删除此条</button>
+            <div class="note-foot-spacer"></div>
+            <button class="secondary-btn small" @click="requestCloseNoteEditor">取消</button>
+            <button class="primary-btn small" :disabled="annoUi.saving" @click="saveNoteEditor">{{ annoUi.saving ? '保存中…' : '保存笔记' }}</button>
+          </div>
+        </div>
+      </div>
 
       <!-- 自动精准续读恢复胶囊提示（2.5 秒优雅浮动展示） -->
       <transition name="resume-pill-fade">
@@ -271,11 +559,13 @@
       <!-- Aa 排版控制面板 -->
       <div class="aa-panel" v-if="reader.aaOpen" @click.stop>
         <div class="aa-themes">
-          <button v-for="t in readerThemes" :key="t.key" class="theme-swatch" :class="['swatch-' + t.key, { active: prefs.theme === t.key }]" @click="prefs.theme = t.key">
+          <button v-for="t in readerThemes" :key="t.key" class="theme-swatch" :class="['swatch-' + t.key, { active: readerThemeKey === t.key }]" @click="pickReaderTheme(t.key)">
             <span class="swatch-aa">Aa</span>
             <span class="swatch-label">{{ t.label }}</span>
           </button>
         </div>
+        <div class="aa-hint" v-if="reader.chmWeb">原版网页模式可随时切换护眼主题；含白底图片时可点顶部 ◐ 切换反色</div>
+        <template v-if="!reader.chmWeb">
         <div class="aa-row">
           <div class="aa-label">字体</div>
           <div class="seg">
@@ -307,22 +597,23 @@
             <button :class="{ active: prefs.layoutMode === 'scroll' }" @click="prefs.layoutMode = 'scroll'">上下滚动</button>
           </div>
         </div>
-        <div class="aa-row" v-if="reader.kind === 'epub'">
-          <div class="aa-label">翻页</div>
+        <div class="aa-row" v-if="viewportWidth >= 860 && (reader.kind === 'epub' || (reader.kind === 'pdf' && !reader.pdfNativeMode) || prefs.layoutMode === 'paged')">
+          <div class="aa-label">视图</div>
           <div class="seg">
             <button :class="{ active: prefs.epubSpread === 'auto' }" @click="setEpubSpread('auto')">双页并排</button>
             <button :class="{ active: prefs.epubSpread === 'none' }" @click="setEpubSpread('none')">单页视图</button>
           </div>
         </div>
-        <div class="aa-row" v-else>
+        <div class="aa-row" v-if="reader.kind === 'text' || reader.kind === 'md'">
           <div class="aa-label">版心</div>
           <div class="seg">
             <button v-for="w in readerWidthOptions" :key="w.key" :class="{ active: prefs.width === w.key }" @click="prefs.width = w.key">{{ w.label }}</button>
           </div>
         </div>
+        </template>
       </div>
 
-      <!-- 左侧「目录 (TOC) | 书签 (Bookmarks)」双标签页滑出抽屉 -->
+      <!-- 左侧「目录 (TOC) | 书签 (Bookmarks) | 笔记 (Notes)」三标签页滑出抽屉 -->
       <div class="toc-scrim" v-if="reader.tocOpen" @click="reader.tocOpen = false"></div>
       <aside class="toc-drawer" :class="{ open: reader.tocOpen }" @click.stop>
         <div class="drawer-tabs">
@@ -330,15 +621,22 @@
             class="drawer-tab"
             :class="{ active: reader.drawerTab === 'toc' }"
             @click="reader.drawerTab = 'toc'">
-            <span>目录 (TOC)</span>
+            <span>目录</span>
             <span class="drawer-tab-badge">{{ tocTotalCount }}</span>
           </button>
           <button
             class="drawer-tab"
             :class="{ active: reader.drawerTab === 'bookmarks' }"
             @click="reader.drawerTab = 'bookmarks'">
-            <span>书签 (Bookmarks)</span>
+            <span>书签</span>
             <span class="drawer-tab-badge" :class="{ 'has-bm': reader.bookmarks.length > 0 }">{{ reader.bookmarks.length }}</span>
+          </button>
+          <button
+            class="drawer-tab"
+            :class="{ active: reader.drawerTab === 'notes' }"
+            @click="reader.drawerTab = 'notes'">
+            <span>笔记</span>
+            <span class="drawer-tab-badge" :class="{ 'has-note': reader.annotations.length > 0 }">{{ reader.annotations.length }}</span>
           </button>
         </div>
 
@@ -359,7 +657,7 @@
               <button v-for="h in filteredMdToc" :key="h.id" class="toc-item" :class="['toc-level-' + h.level, { active: reader.activeHeading === h.id }]" @click="scrollToHeading(h.id)">{{ h.text }}</button>
             </template>
             <template v-else-if="reader.kind === 'epub'">
-              <button v-for="(item, idx) in filteredEpubToc" :key="item.href + ':' + idx" class="toc-item" :class="['toc-level-' + item.level, { active: reader.epubCurrentHref === item.href }]" @click="goEpubHref(item.href)">
+              <button v-for="(item, idx) in filteredEpubToc" :key="item.href + ':' + idx" class="toc-item" :class="['toc-level-' + item.level, { active: isEpubTocActive(item) }]" @click="goEpubHref(item.href)">
                 <span class="toc-index">{{ idx + 1 }}</span>
                 <span class="toc-text">{{ item.label }}</span>
               </button>
@@ -381,7 +679,7 @@
         </template>
 
         <!-- 选项卡 2：书签 (Bookmarks) -->
-        <template v-else>
+        <template v-else-if="reader.drawerTab === 'bookmarks'">
           <div class="bookmarks-header-bar">
             <span class="bookmarks-sub">按添加时间倒序排列</span>
             <button class="add-bm-inline-btn" @click="toggleCurrentBookmark">
@@ -410,18 +708,54 @@
             </div>
           </div>
         </template>
+
+        <!-- 选项卡 3：笔记与标记 (Notes & Highlights) -->
+        <template v-else>
+          <input class="toc-search" type="search" v-model="reader.notesQuery" placeholder="搜索摘录原文或笔记内容…">
+          <div class="notes-filter-bar">
+            <div class="notes-filter-seg">
+              <button :class="{ active: reader.notesFilter === 'all' }" @click="reader.notesFilter = 'all'">全部 ({{ reader.annotations.length }})</button>
+              <button :class="{ active: reader.notesFilter === 'notes' }" @click="reader.notesFilter = 'notes'">仅含笔记 ({{ notesOnlyCount }})</button>
+            </div>
+          </div>
+          <div class="toc-list bookmark-list notes-drawer-list">
+            <div
+              v-for="item in filteredAnnotations"
+              :key="item.id"
+              class="note-card"
+              :class="'note-card-c-' + (item.color || 'red')"
+              @click="jumpToAnnotation(item)">
+              <div class="bm-card-top">
+                <span class="note-color-pill" :class="'dot-' + (item.color || 'red')"></span>
+                <span class="bm-badge">{{ item.label || '标记' }}</span>
+                <span class="bm-progress" v-if="item.progress !== undefined">{{ Math.round(item.progress) }}%</span>
+                <button class="bm-del-btn" title="编辑笔记" @click.stop="openNoteEditorForExisting(item)" aria-label="编辑笔记">✎</button>
+                <button class="bm-del-btn" title="复制摘录" @click.stop="copyTextToClipboard(item.quote)" aria-label="复制摘录">📋</button>
+                <button class="bm-del-btn" title="删除此条" @click.stop="removeAnnotation(item)" aria-label="删除此条">✕</button>
+              </div>
+              <div class="note-card-quote" v-if="item.quote">{{ item.quote }}</div>
+              <div class="note-card-body" v-if="item.note">{{ item.note }}</div>
+              <div class="bm-time">{{ formatBookmarkTime(item.updated_at || item.created_at) }}</div>
+            </div>
+            <div class="toc-empty" v-if="filteredAnnotations.length === 0">
+              <div style="font-size: 26px; margin-bottom: 6px;">📝</div>
+              <div>{{ reader.annotations.length === 0 ? '暂无标记与笔记' : '没有匹配的记录' }}</div>
+              <div style="margin-top: 4px; opacity: 0.75;" v-if="reader.annotations.length === 0">选中正文文字后，点击顶部「标记」或「笔记」即可保存，并自动同步生成 Markdown 笔记文件</div>
+            </div>
+          </div>
+        </template>
       </aside>
 
       <!-- 沉浸翻页眉标（隐藏顶部工具栏时轻柔展示章节名） -->
       <div class="paged-running-header" v-if="isPaged && !reader.toolbarVisible && !reader.loading && !reader.error && !reader.chmWeb">{{ readerSubtitle }}</div>
 
       <!-- CHM 原版网页模式：iframe 原样承载 CHM 内的 HTML / 图片 / 超链接（覆盖在纯文本阅读区之上） -->
-      <div class="chm-stage" v-if="reader.chmWeb">
+      <div class="chm-stage" v-if="reader.chmWeb" :class="{ 'chm-inverted': reader.chmInvert && readerThemeObj.dark, 'tint-on': reader.chmInvert && readerThemeObj.tint }">
         <iframe ref="chmFrameEl" name="rbook-chm" class="chm-frame" @load="onChmFrameLoad" title="CHM 原版网页"></iframe>
       </div>
 
-      <!-- 正文阅读区（TXT / UMD / MD：默认自适应分页 + 左右划屏翻页，支持切换上下滚动） -->
-      <div class="reader-scroll" ref="readerScrollEl" :class="{ paged: isPaged }" v-show="reader.kind === 'text' || reader.kind === 'md'" @scroll.passive="onReaderScroll" @click="onReaderStageTap"
+      <!-- 正文阅读区（TXT / UMD / MD：默认自适应分页 + 宽屏双页并排 + 左右划屏翻页，支持切换上下滚动） -->
+      <div class="reader-scroll" ref="readerScrollEl" :class="{ paged: isPaged, 'two-page': isPaged && isTwoPageMode }" v-show="reader.kind === 'text' || reader.kind === 'md'" @scroll.passive="onReaderScroll" @click="onReaderStageTap"
         @touchstart.passive="onReaderTouchStart" @touchend="onReaderTouchEnd" @touchcancel="onReaderTouchCancel">
         <div class="reader-status" v-if="reader.loading && !reader.content && !reader.mdHtml">
           <div class="spinner"></div><span>正在打开…</span>
@@ -431,33 +765,53 @@
           <button class="secondary-btn" @click="retryReader">重试</button>
         </div>
 
-        <article class="reader-page text-page" v-if="reader.kind === 'text' && reader.content && !reader.error">
-          <h2 class="chapter-heading">{{ reader.chapterTitle }}</h2>
-          <p v-for="(para, idx) in readerParagraphs" :key="reader.current + ':' + idx">{{ para }}</p>
-          <nav class="chapter-nav">
-            <button class="chapter-nav-btn" :disabled="reader.current <= 0 || reader.loading" @click="prevChapter">‹ 上一章</button>
-            <span class="chapter-nav-pos">{{ reader.current + 1 }} / {{ reader.total }}</span>
-            <button class="chapter-nav-btn" :disabled="reader.current >= reader.total - 1 || reader.loading" @click="nextChapter">下一章 ›</button>
-          </nav>
-        </article>
+        <div class="paged-viewport" :class="{ 'two-page': isPaged && isTwoPageMode }">
+          <article class="reader-page text-page" v-if="reader.kind === 'text' && reader.content && !reader.error">
+            <h2 class="chapter-heading">{{ reader.chapterTitle }}</h2>
+            <p v-for="(para, idx) in readerParagraphs" :key="reader.current + ':' + idx" :data-para-idx="idx" v-html="renderAnnotatedParagraph(para, idx)"></p>
+            <nav class="chapter-nav">
+              <button class="chapter-nav-btn" :disabled="reader.current <= 0 || reader.loading" @click="prevChapter">‹ 上一章</button>
+              <span class="chapter-nav-pos">{{ reader.current + 1 }} / {{ reader.total }}</span>
+              <button class="chapter-nav-btn" :disabled="reader.current >= reader.total - 1 || reader.loading" @click="nextChapter">下一章 ›</button>
+            </nav>
+          </article>
 
-        <article class="reader-page markdown-body" v-if="reader.kind === 'md' && reader.mdHtml && !reader.error" v-html="reader.mdHtml"></article>
+          <article class="reader-page markdown-body" v-if="reader.kind === 'md' && reader.mdHtml && !reader.error" v-html="reader.mdHtml"></article>
+        </div>
       </div>
 
-      <!-- EPUB 独立原生挂载区（三区轻触丝滑翻页，严禁放入 Vue ref/reactive 实例） -->
-      <div class="epub-stage" v-show="reader.kind === 'epub'">
+      <!-- EPUB 独立原生挂载区（流式文字书放开选字并由 iframe 与外层舞台接管轻触/划屏/滚轮翻页；固定版式漫画保留遮罩层） -->
+      <div
+        class="epub-stage"
+        ref="epubStageEl"
+        :class="{ 'epub-selectable': !reader.epubFixedLayout }"
+        v-show="reader.kind === 'epub'"
+        @click="onEpubStageClick"
+        @touchstart.passive="onStageSwipeStart"
+        @touchend="onStageSwipeEnd"
+        @touchcancel="onStageSwipeCancel">
         <div class="reader-status" v-if="reader.loading">
           <div class="spinner"></div><span>正在流式载入 EPUB 电子书…</span>
         </div>
         <div class="reader-status error" v-else-if="reader.error">
           <span>{{ reader.error }}</span>
-          <button class="secondary-btn" @click="retryReader">重试</button>
+          <button class="secondary-btn" @click.stop="retryReader">重试</button>
         </div>
-        <div id="epub-viewer-mount" class="epub-mount" :class="{ 'spread-single': prefs.epubSpread === 'none' }"></div>
-        <div class="epub-tap-overlay" v-show="!reader.loading && !reader.error" @click.stop="onEpubTap"></div>
+        <div
+          id="epub-viewer-mount"
+          class="epub-mount"
+          :class="{ 'spread-single': !epubCanSpread || prefs.epubSpread === 'none', 'is-two-page': reader.epubIsTwoPage }"></div>
+        <div
+          class="epub-tap-overlay"
+          ref="epubOverlayEl"
+          v-show="!reader.loading && !reader.error && (reader.epubFixedLayout || (epubTouchMode && !reader.epubSelecting))"
+          @click.stop="onEpubOverlayClick"
+          @touchstart.passive.stop="onEpubOverlayTouchStart"
+          @touchend.stop="onEpubOverlayTouchEnd"
+          @touchcancel.stop="onEpubOverlayTouchCancel"></div>
       </div>
 
-      <!-- PDF 独立原生挂载区（严禁放入 Vue ref/reactive 实例） -->
+      <!-- PDF 独立原生挂载区（画布 + 透明文本层 TextLayer + 高亮标注层，严禁放入 Vue ref/reactive 实例） -->
       <div class="pdf-stage" v-show="reader.kind === 'pdf'">
         <div class="reader-status" v-if="reader.loading && !reader.pdfNativeMode">
           <div class="spinner"></div><span>正在按 64KB 分块流式加载 PDF…</span>
@@ -479,7 +833,18 @@
         </iframe>
 
         <div class="pdf-canvas-scroller" v-show="!reader.pdfNativeMode && !reader.error" @click="onReaderStageTap" @touchstart.passive="onStageSwipeStart" @touchend="onStageSwipeEnd">
-          <canvas id="pdf-canvas-mount" class="pdf-canvas" :class="{ 'pdf-night-filter': isPdfNightInverted }"></canvas>
+          <div class="pdf-page-wrap" :class="{ 'tint-on': isPdfNightInverted && readerThemeObj.tint, 'pdf-spread': isTwoPageMode && reader.pdfRightPage > 0 }">
+            <div class="pdf-page-slot" :data-pdf-page="reader.current">
+              <canvas id="pdf-canvas-mount" class="pdf-canvas" :class="{ 'pdf-night-filter': isPdfNightInverted }"></canvas>
+              <div id="pdf-hl-layer-1" class="pdf-hl-layer" :class="{ 'pdf-hl-dark': isPdfNightInverted }"></div>
+              <div id="pdf-text-layer-1" class="pdf-text-layer" :data-pdf-page="reader.current"></div>
+            </div>
+            <div class="pdf-page-slot" v-show="isTwoPageMode && reader.pdfRightPage > 0" :data-pdf-page="reader.pdfRightPage">
+              <canvas id="pdf-canvas-mount-2" class="pdf-canvas" :class="{ 'pdf-night-filter': isPdfNightInverted }"></canvas>
+              <div id="pdf-hl-layer-2" class="pdf-hl-layer" :class="{ 'pdf-hl-dark': isPdfNightInverted }"></div>
+              <div id="pdf-text-layer-2" class="pdf-text-layer" :data-pdf-page="reader.pdfRightPage"></div>
+            </div>
+          </div>
         </div>
 
         <div class="pdf-bottom-bar" :class="{ 'toolbar-hidden': !reader.toolbarVisible }" v-if="!reader.pdfNativeMode && reader.total > 0 && !reader.error" @click.stop>
@@ -489,12 +854,12 @@
             <span class="chapter-nav-pos">/ {{ reader.total }} 页</span>
             <button type="submit" class="secondary-btn small">跳转</button>
           </form>
-          <button class="chapter-nav-btn" :disabled="reader.current >= reader.total || reader.pdfRendering" @click="pdfNextPage">下一页 ›</button>
+          <button class="chapter-nav-btn" :disabled="(reader.pdfRightPage ? reader.pdfRightPage >= reader.total : reader.current >= reader.total) || reader.pdfRendering" @click="pdfNextPage">下一页 ›</button>
         </div>
       </div>
 
-      <!-- Markdown 侧边浮动大纲 -->
-      <nav class="md-outline" v-if="reader.kind === 'md' && reader.mdToc.length > 0 && !reader.error">
+      <!-- Markdown 侧边浮动大纲（双页分页时隐藏，避免遮挡右栏正文） -->
+      <nav class="md-outline" v-if="reader.kind === 'md' && reader.mdToc.length > 0 && !reader.error && !(isPaged && isTwoPageMode)">
         <div class="md-outline-title">大纲</div>
         <button v-for="h in reader.mdToc" :key="'o:' + h.id" class="md-outline-item" :class="['toc-level-' + h.level, { active: reader.activeHeading === h.id }]" @click="scrollToHeading(h.id)">{{ h.text }}</button>
       </nav>
@@ -523,18 +888,40 @@
             </li>
             <li v-if="draft.media_dirs.length === 0" class="dir-empty">尚未选择目录（保存后将自动回退至示例目录）</li>
           </ul>
-          <button class="secondary-btn" v-if="!explorerOpen" @click="openExplorer">+ 从服务器/主机添加媒体文件夹</button>
+          <button class="secondary-btn" v-if="!explorerOpen || explorerTarget !== 'media'" @click="openExplorer('media')">+ 从服务器/主机添加媒体文件夹</button>
+        </section>
 
-          <!-- 宿主机目录树浏览器 -->
-          <div class="host-explorer" v-if="explorerOpen">
+        <!-- 模块 A2：标记与笔记存放文件夹（支持自定义与自动生成 Markdown） -->
+        <section class="settings-section">
+          <div class="section-title">📝 笔记与标记存放文件夹（服务器 / 宿主机）</div>
+          <p class="section-hint">每本书的划重点标记与笔记将自动在此目录中保存为结构化 <code>.json</code> 与可读的同名 <code>.md</code> 文件（目录需具备写入权限）。</p>
+          <div class="notes-dir-box">
+            <input class="text-input" type="text" v-model.trim="draft.notes_dir" :placeholder="config.default_notes_dir || '默认程序目录/notes'">
+          </div>
+          <div class="inline-row wrap" style="margin-top: 8px;">
+            <button class="secondary-btn" @click="openExplorer('notes')">📂 从服务器/主机选择文件夹</button>
+            <button class="secondary-btn" v-if="config.default_notes_dir && draft.notes_dir !== config.default_notes_dir" @click="resetDefaultNotesDir">↩️ 恢复默认目录</button>
+          </div>
+          <label class="migrate-checkbox" v-if="draft.notes_dir && config.notes_dir && draft.notes_dir !== config.notes_dir">
+            <input type="checkbox" v-model="draft.migrate_notes">
+            <span>切换目录时，自动将原目录中已有笔记复制到新目录（不覆盖同名较新文件，原目录保留不变）</span>
+          </label>
+        </section>
+
+        <!-- 共享宿主机目录树浏览器（同时服务媒体目录与笔记目录选择） -->
+        <section class="settings-section host-explorer-wrap" v-if="explorerOpen">
+          <div class="section-title" style="margin-bottom: 8px;">
+            {{ explorerTarget === 'notes' ? '📂 选择笔记存放文件夹' : '📂 选择媒体文件夹' }}
+          </div>
+          <div class="host-explorer">
             <div class="explorer-toolbar">
               <div class="shortcut-row">
-                <button class="shortcut" v-for="sc in explorerShortcuts" :key="sc" :class="{ active: explorer.current_path === sc }" @click="loadHostDir(sc)">{{ shortcutLabel(sc) }}</button>
+                <button class="shortcut" v-for="sc in explorerShortcuts" :key="explorerTarget + '-' + sc" :class="{ active: explorer.current_path === sc }" @click="loadHostDir(sc)">{{ shortcutLabel(sc) }}</button>
               </div>
               <div class="explorer-path-row">
                 <button class="secondary-btn small" :disabled="!explorer.parent_path" @click="loadHostDir(explorer.parent_path)">⬆️ 返回上一级</button>
                 <div class="host-crumbs">
-                  <template v-for="(seg, idx) in hostCrumbs" :key="seg.path">
+                  <template v-for="(seg, idx) in hostCrumbs" :key="explorerTarget + '-c-' + seg.path">
                     <span class="crumb-sep" v-if="idx > 1">/</span>
                     <button class="crumb" @click="loadHostDir(seg.path)">{{ seg.name }}</button>
                   </template>
@@ -544,8 +931,13 @@
 
             <div class="explorer-current">
               <span>当前：<code>{{ explorer.current_path }}</code></span>
-              <button class="pick-btn" :disabled="draft.media_dirs.includes(explorer.current_path)" @click="pickDir(explorer.current_path)">
-                {{ draft.media_dirs.includes(explorer.current_path) ? '已选中' : '✅ 选中当前目录' }}
+              <button
+                class="pick-btn"
+                :disabled="explorerTarget === 'notes' ? draft.notes_dir === explorer.current_path : draft.media_dirs.includes(explorer.current_path)"
+                @click="pickDir(explorer.current_path)">
+                {{ explorerTarget === 'notes'
+                  ? (draft.notes_dir === explorer.current_path ? '已选为笔记目录' : '✅ 选为笔记目录')
+                  : (draft.media_dirs.includes(explorer.current_path) ? '已选中' : '✅ 选中当前目录') }}
               </button>
             </div>
 
@@ -553,12 +945,17 @@
               <div class="explorer-loading" v-if="explorerLoading"><div class="spinner small"></div> 读取宿主机目录…</div>
               <div class="explorer-warning" v-else-if="explorer.warning">{{ explorer.warning }}</div>
               <template v-if="!explorerLoading">
-                <div class="explorer-row" v-for="d in explorer.dirs" :key="d.path">
+                <div class="explorer-row" v-for="d in explorer.dirs" :key="explorerTarget + '-d-' + d.path">
                   <button class="explorer-name" @click="loadHostDir(d.path)">
                     <span>📁</span><span class="explorer-label">{{ d.name }}</span><span class="chevron" v-if="d.has_subdirs">›</span>
                   </button>
-                  <button class="pick-btn" :disabled="draft.media_dirs.includes(d.path)" @click="pickDir(d.path)">
-                    {{ draft.media_dirs.includes(d.path) ? '已选中' : '✅ 选中此目录' }}
+                  <button
+                    class="pick-btn"
+                    :disabled="explorerTarget === 'notes' ? draft.notes_dir === d.path : draft.media_dirs.includes(d.path)"
+                    @click="pickDir(d.path)">
+                    {{ explorerTarget === 'notes'
+                      ? (draft.notes_dir === d.path ? '已选中' : '✅ 选中此目录')
+                      : (draft.media_dirs.includes(d.path) ? '已选中' : '✅ 选中此目录') }}
                   </button>
                 </div>
                 <div class="explorer-empty" v-if="explorer.dirs.length === 0 && !explorer.warning">此目录下没有可访问的子文件夹</div>
@@ -593,11 +990,11 @@
             <button class="secondary-btn" :disabled="syncing" @click="syncNowFromSettings">{{ syncing ? '同步中…' : '立即双向同步' }}</button>
           </div>
           <div class="inline-row wrap">
-            <button class="secondary-btn" @click="exportProgress">⬇️ 导出进度 JSON</button>
-            <button class="secondary-btn" @click="importOpen = !importOpen">⬆️ 导入进度 JSON</button>
+            <button class="secondary-btn" @click="exportProgress">⬇️ 导出进度与笔记 JSON</button>
+            <button class="secondary-btn" @click="importOpen = !importOpen">⬆️ 导入进度与笔记 JSON</button>
           </div>
           <div class="import-box" v-if="importOpen">
-            <textarea class="text-area" v-model="importText" placeholder='粘贴导出的进度 JSON，例如 {"state": {...}}'></textarea>
+            <textarea class="text-area" v-model="importText" placeholder='粘贴导出的进度 JSON，例如 {"state": {...}, "annotations": {...}}'></textarea>
             <div class="inline-row">
               <button class="secondary-btn" @click="importProgress">合并导入（按时间戳保留较新项）</button>
             </div>
@@ -607,7 +1004,7 @@
 
       <div class="modal-footer">
         <button class="secondary-btn" @click="closeSettings">取消</button>
-        <button class="primary-btn" :disabled="savingConfig" @click="saveSettings">{{ savingConfig ? '保存中…' : '保存设置并刷新书库' }}</button>
+        <button class="primary-btn" :disabled="savingConfig" @click="saveSettings">{{ savingConfig ? '保存中…' : '保存设置' }}</button>
       </div>
     </div>
   </div>
@@ -618,6 +1015,6 @@
   </transition>
 </div>
 
-<script src="/static/js/app.js?v=20261116tap"></script>
+<script type="module" src="/static/js/app.js?v=20261207e"></script>
 </body>
 </html>

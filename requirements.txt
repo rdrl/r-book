@@ -1,0 +1,9 @@
+aiofiles==25.1.0
+chardet==7.7.0
+fastapi==0.162.0
+loguru==0.8.0
+mobi==0.4.1
+pydantic==2.14.1
+standard-imghdr==3.13.0
+uvicorn==0.54.0
+zhconv==1.4.3

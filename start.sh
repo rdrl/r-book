@@ -26,7 +26,16 @@ stop_existing() {
     OLD_PID="$(cat "${PID_FILE}" 2>/dev/null || true)"
     if [ -n "${OLD_PID}" ] && kill -0 "${OLD_PID}" 2>/dev/null; then
       kill "${OLD_PID}" 2>/dev/null || true
-      sleep 0.5
+      for _ in $(seq 1 25); do
+        if ! kill -0 "${OLD_PID}" 2>/dev/null; then
+          break
+        fi
+        sleep 0.2
+      done
+      if kill -0 "${OLD_PID}" 2>/dev/null; then
+        kill -9 "${OLD_PID}" 2>/dev/null || true
+        sleep 0.2
+      fi
     fi
     rm -f "${PID_FILE}"
   fi
