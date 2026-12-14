@@ -1591,22 +1591,38 @@ createApp({
         });
       }, { immediate: true });
 
+      const epubWheelState = { accum: 0, lastTs: 0, cooldownUntil: 0 };
+
+      function consumeWheelStep(state, mag, threshold, cooldownMs) {
+        if (!mag) return 0;
+        const now = Date.now();
+        if (now < state.cooldownUntil) {
+          state.accum = 0;
+          return 0;
+        }
+        if (now - state.lastTs > 220 || (state.accum && state.accum * mag < 0)) {
+          state.accum = 0;
+        }
+        state.accum += mag;
+        state.lastTs = now;
+        if (Math.abs(state.accum) < threshold) return 0;
+        const dir = state.accum > 0 ? 1 : -1;
+        state.accum = 0;
+        state.cooldownUntil = now + cooldownMs;
+        return dir;
+      }
+
       function handleEpubWheel(e) {
         if (!reader.open || reader.kind !== "epub" || reader.loading || reader.error) return;
         if (reader.tocOpen || reader.aaOpen || annoUi.editorOpen) return;
         if (e.ctrlKey || e.metaKey) return;
-        let dx = Number(e.deltaX || 0);
-        let dy = Number(e.deltaY || 0);
-        if (e.deltaMode === 1) { dx *= 32; dy *= 32; }
-        else if (e.deltaMode === 2) { dx *= 400; dy *= 400; }
+        const { dx, dy } = normalizeWheelDelta(e);
         const mag = Math.abs(dx) > Math.abs(dy) ? dx : dy;
         if (e.cancelable) e.preventDefault();
-        if (Math.abs(mag) < 24) return;
-        const now = Date.now();
-        if (now < epubWheelCooldownUntil) return;
-        epubWheelCooldownUntil = now + 340;
+        const dir = consumeWheelStep(epubWheelState, mag, 28, 220);
+        if (!dir) return;
         if (reader.toolbarVisible) reader.toolbarVisible = false;
-        if (mag > 0) epubNextPage();
+        if (dir > 0) epubNextPage();
         else epubPrevPage();
       }
 
@@ -2535,8 +2551,8 @@ createApp({
       });
 
       /* 仅在分页模式下挂载非 passive 的 touchmove 与 wheel：拦截横向划屏回弹并支持桌面鼠标滚轮翻页，同时保留代码块/表格内部滚动 */
-      let pagedWheelCooldownUntil = 0;
-      let pdfWheelCooldownUntil = 0;
+      const pagedWheelState = { accum: 0, lastTs: 0, cooldownUntil: 0 };
+      const pdfWheelState = { accum: 0, lastTs: 0, cooldownUntil: 0 };
 
       function normalizeWheelDelta(e) {
         let dx = Number(e.deltaX || 0);
@@ -2567,12 +2583,10 @@ createApp({
           }
         }
         if (e.cancelable) e.preventDefault();
-        if (Math.abs(mag) < 18) return;
-        const now = Date.now();
-        if (now < pagedWheelCooldownUntil) return;
-        pagedWheelCooldownUntil = now + 260;
+        const dir = consumeWheelStep(pagedWheelState, mag, 28, 160);
+        if (!dir) return;
         if (reader.toolbarVisible) reader.toolbarVisible = false;
-        goPage(reader.page + (mag > 0 ? 1 : -1));
+        goPage(reader.page + dir);
       }
 
       function onPdfWheel(e) {
@@ -2588,12 +2602,10 @@ createApp({
           if ((dy < 0 && !atTop) || (dy > 0 && !atBottom)) return;
         }
         if (e.cancelable) e.preventDefault();
-        if (Math.abs(mag) < 20) return;
-        const now = Date.now();
-        if (now < pdfWheelCooldownUntil) return;
-        pdfWheelCooldownUntil = now + 300;
+        const dir = consumeWheelStep(pdfWheelState, mag, 28, 220);
+        if (!dir) return;
         if (reader.toolbarVisible) reader.toolbarVisible = false;
-        if (mag > 0) pdfNextPage();
+        if (dir > 0) pdfNextPage();
         else pdfPrevPage();
       }
 
