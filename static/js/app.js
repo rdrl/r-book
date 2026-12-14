@@ -273,6 +273,8 @@ createApp({
               return bm;
             }
           } else if (reader.kind === "md") {
+            const bmCh = Number.isInteger(loc.chapter) ? loc.chapter : Number(loc.chapter || 0);
+            if (reader.total > 1 && bmCh !== reader.current) continue;
             if (Number.isInteger(loc.block)) {
               const endBlk = isPaged.value && reader.pageEndBlock >= reader.currentBlock ? reader.pageEndBlock : reader.currentBlock;
               if (loc.block >= reader.currentBlock && loc.block <= endBlk) return bm;
@@ -350,6 +352,9 @@ createApp({
         }
         if (reader.kind === "md") {
           const h = reader.mdToc.find((x) => x.id === reader.activeHeading);
+          if (reader.total > 1) {
+            return reader.chapterTitle || (h && h.text) || ("第 " + ((reader.current || 0) + 1) + " 章");
+          }
           return h && h.text ? h.text : (reader.title || "Markdown");
         }
         if (reader.kind === "epub") {
@@ -377,6 +382,7 @@ createApp({
         if (reader.kind === "md") {
           return Object.assign({
             type: "md",
+            chapter: reader.current || 0,
             scrollRatio: frac,
             scroll: frac,
             heading: reader.activeHeading || "",
@@ -455,9 +461,14 @@ createApp({
               if (target) await epubRenditionInstance.display(target);
             }
           } else if (reader.kind === "md") {
-            await nextTick();
-            restorePosition(loc);
-            updateReaderProgress();
+            const ch = Number.isInteger(loc.chapter) ? loc.chapter : Number(loc.chapter || 0);
+            if (reader.total > 1 && ch !== reader.current) {
+              await loadMarkdown(ch, loc, true);
+            } else {
+              await nextTick();
+              restorePosition(loc);
+              updateReaderProgress();
+            }
           } else {
             const ch = Number.isInteger(loc.chapter) ? loc.chapter : Number(loc.chapter || 0);
             if (ch !== reader.current) {
@@ -736,7 +747,7 @@ createApp({
         }
 
         if (reader.kind === "md") {
-          const mdEl = readerScrollEl.value ? readerScrollEl.value.querySelector(".markdown-body") : null;
+          const mdEl = readerScrollEl.value ? (readerScrollEl.value.querySelector(".md-content-host") || readerScrollEl.value.querySelector(".markdown-body")) : null;
           if (!mdEl || !mdEl.contains(range.commonAncestorContainer)) return null;
           let start = getTextOffsetInRoot(mdEl, range.startContainer, range.startOffset);
           let end = getTextOffsetInRoot(mdEl, range.endContainer, range.endOffset);
@@ -754,6 +765,7 @@ createApp({
             progress: Number(reader.progress || 0),
             locator: {
               type: "md",
+              chapter: reader.current || 0,
               start: start,
               end: end,
               block: blockIdx,
@@ -1146,7 +1158,14 @@ createApp({
           ? ((isPagedDom() && pagedAnchor && Number.isInteger(pagedAnchor.block)) ? Object.assign({}, pagedAnchor) : captureAnchor())
           : null;
 
-        const mdAnnos = (reader.annotations || []).filter((a) => a && a.locator && a.locator.type === "md");
+        const mdAnnos = (reader.annotations || []).filter((a) => {
+          if (!a || !a.locator || a.locator.type !== "md") return false;
+          if (reader.total > 1) {
+            const ch = Number.isInteger(a.locator.chapter) ? a.locator.chapter : Number(a.locator.chapter || 0);
+            return ch === (reader.current || 0);
+          }
+          return true;
+        });
         if (!mdAnnos.length) {
           reader.mdHtml = reader.mdRawHtml;
         } else {
@@ -1876,6 +1895,10 @@ createApp({
               await epubRenditionInstance.display(loc.cfi || loc.href);
             }
           } else if (reader.kind === "md") {
+            const ch = Number.isInteger(loc.chapter) ? loc.chapter : Number(loc.chapter || 0);
+            if (reader.total > 1 && ch !== reader.current) {
+              await loadMarkdown(ch, loc, true);
+            }
             await nextTick();
             const markEl = readerScrollEl.value ? readerScrollEl.value.querySelector('mark[data-anno-id="' + CSS.escape(item.id) + '"]') : null;
             if (markEl) {
@@ -2031,14 +2054,14 @@ createApp({
 
       const tocTotalCount = computed(() => {
         if (reader.chmWeb && reader.chmInfo) return (reader.chmInfo.toc || []).length;
-        if (reader.kind === "md") return reader.mdToc.length;
+        if (reader.kind === "md" && reader.total <= 1) return reader.mdToc.length;
         if (reader.kind === "epub") return reader.epubToc.length;
         if (reader.kind === "pdf") return reader.pdfToc.length;
         return reader.total;
       });
 
       const tocFilteredCount = computed(() => {
-        if (reader.kind === "md") return filteredMdToc.value.length;
+        if (reader.kind === "md" && reader.total <= 1) return filteredMdToc.value.length;
         if (reader.kind === "epub") return filteredEpubToc.value.length;
         if (reader.kind === "pdf") return filteredPdfToc.value.length;
         return filteredChapters.value.length;
@@ -2068,6 +2091,9 @@ createApp({
         }
         if (reader.kind === "md") {
           const h = reader.mdToc.find((x) => x.id === reader.activeHeading);
+          if (reader.total > 1) {
+            return (reader.chapterTitle || (h ? h.text : "")) + " · " + (reader.current + 1) + "/" + reader.total;
+          }
           return h ? h.text : (reader.author || "Markdown");
         }
         if (reader.kind === "epub") {
@@ -2224,9 +2250,11 @@ createApp({
         const el = readerScrollEl.value;
         const page = el ? el.querySelector(".reader-page") : null;
         if (!page) return [];
-        return reader.kind === "md"
-          ? Array.from(page.children)
-          : Array.from(page.querySelectorAll(":scope > h2, :scope > p"));
+        if (reader.kind === "md") {
+          const host = page.querySelector(":scope > .md-content-host");
+          return Array.from((host || page).children);
+        }
+        return Array.from(page.querySelectorAll(":scope > h2, :scope > p"));
       }
 
       function captureAnchor() {
@@ -2392,9 +2420,14 @@ createApp({
         const geo = measurePagedGeometry();
         let maxCol = 0;
         if (geo) {
-          const children = page.children;
-          for (let i = children.length - 1; i >= 0; i--) {
-            const rs = children[i].getClientRects();
+          const mdHost = reader.kind === "md" ? page.querySelector(":scope > .md-content-host") : null;
+          const tailNodes = [];
+          if (mdHost) tailNodes.push(...Array.from(mdHost.children));
+          Array.from(page.children).forEach((ch) => {
+            if (ch !== mdHost) tailNodes.push(ch);
+          });
+          for (let i = tailNodes.length - 1; i >= 0; i--) {
+            const rs = tailNodes[i].getClientRects();
             if (rs.length > 0) {
               maxCol = endColOfRect(rs[rs.length - 1], geo.origin, geo.vStride);
               break;
@@ -2501,13 +2534,78 @@ createApp({
         if (el) pagedResizeObserver.observe(el);
       });
 
-      /* 仅在分页模式下挂载非 passive 的 touchmove，拦截横向划屏时的浏览器橡皮筋回弹，同时保留代码块/表格滚动 */
+      /* 仅在分页模式下挂载非 passive 的 touchmove 与 wheel：拦截横向划屏回弹并支持桌面鼠标滚轮翻页，同时保留代码块/表格内部滚动 */
+      let pagedWheelCooldownUntil = 0;
+      let pdfWheelCooldownUntil = 0;
+
+      function normalizeWheelDelta(e) {
+        let dx = Number(e.deltaX || 0);
+        let dy = Number(e.deltaY || 0);
+        if (e.deltaMode === 1) { dx *= 32; dy *= 32; }
+        else if (e.deltaMode === 2) { dx *= 400; dy *= 400; }
+        return { dx, dy };
+      }
+
+      function onReaderWheel(e) {
+        if (!reader.open || !isPagedDom() || reader.loading || reader.error) return;
+        if (reader.tocOpen || reader.aaOpen || annoUi.editorOpen) return;
+        if (e.ctrlKey || e.metaKey) return;
+        const { dx, dy } = normalizeWheelDelta(e);
+        const mag = Math.abs(dx) > Math.abs(dy) ? dx : dy;
+        const target = e.target;
+        const scroller = target && target.closest ? target.closest("pre, .table-wrap") : null;
+        if (scroller) {
+          const horiz = Math.abs(dx) > Math.abs(dy);
+          if (horiz && scroller.scrollWidth > scroller.clientWidth + 2) {
+            const atLeft = scroller.scrollLeft <= 1;
+            const atRight = scroller.scrollLeft + scroller.clientWidth >= scroller.scrollWidth - 2;
+            if ((dx < 0 && !atLeft) || (dx > 0 && !atRight)) return;
+          } else if (!horiz && scroller.scrollHeight > scroller.clientHeight + 2) {
+            const atTop = scroller.scrollTop <= 1;
+            const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
+            if ((dy < 0 && !atTop) || (dy > 0 && !atBottom)) return;
+          }
+        }
+        if (e.cancelable) e.preventDefault();
+        if (Math.abs(mag) < 18) return;
+        const now = Date.now();
+        if (now < pagedWheelCooldownUntil) return;
+        pagedWheelCooldownUntil = now + 260;
+        if (reader.toolbarVisible) reader.toolbarVisible = false;
+        goPage(reader.page + (mag > 0 ? 1 : -1));
+      }
+
+      function onPdfWheel(e) {
+        if (!reader.open || reader.kind !== "pdf" || reader.pdfNativeMode || reader.loading || reader.error || reader.pdfRendering) return;
+        if (reader.tocOpen || reader.aaOpen || annoUi.editorOpen) return;
+        if (e.ctrlKey || e.metaKey) return;
+        const scroller = e.currentTarget;
+        const { dx, dy } = normalizeWheelDelta(e);
+        const mag = Math.abs(dx) > Math.abs(dy) ? dx : dy;
+        if (scroller && scroller.scrollHeight > scroller.clientHeight + 4) {
+          const atTop = scroller.scrollTop <= 2;
+          const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
+          if ((dy < 0 && !atTop) || (dy > 0 && !atBottom)) return;
+        }
+        if (e.cancelable) e.preventDefault();
+        if (Math.abs(mag) < 20) return;
+        const now = Date.now();
+        if (now < pdfWheelCooldownUntil) return;
+        pdfWheelCooldownUntil = now + 300;
+        if (reader.toolbarVisible) reader.toolbarVisible = false;
+        if (mag > 0) pdfNextPage();
+        else pdfPrevPage();
+      }
+
       watch([readerScrollEl, isPaged], ([el, paged], _prev, onCleanup) => {
         if (!el || !paged) return;
         const onMove = (ev) => onReaderTouchMove(ev);
+        const onWheel = (ev) => onReaderWheel(ev);
         el.addEventListener("touchmove", onMove, { passive: false });
+        el.addEventListener("wheel", onWheel, { passive: false });
         onCleanup(() => {
           el.removeEventListener("touchmove", onMove);
+          el.removeEventListener("wheel", onWheel);
         });
       }, { immediate: true });
 
@@ -2517,21 +2615,27 @@ createApp({
         scheduleSave();
       }
 
-      /* 翻页：TXT/UMD 越过本章首尾自动平滑进入上一章末页 / 下一章首页；MD 到头阻尼回弹 */
+      /* 翻页：TXT/UMD/多章 MD 越过本章首尾自动平滑进入上一章末页 / 下一章首页；单章到头阻尼回弹 */
       async function goPage(n) {
         if (!isPagedDom()) return;
         anchorHold = null;
         if (reader.aaOpen) reader.aaOpen = false;
         if (n < 0 || n >= reader.pages) {
           const forward = n >= reader.pages;
-          const canCross = reader.kind === "text" && !reader.loading &&
+          const canCross = (reader.kind === "text" || reader.kind === "md") && !reader.loading &&
             (forward ? reader.current < reader.total - 1 : reader.current > 0);
           if (!canCross) {
             setPage(reader.page, true);
             showToast(forward ? "已是最后一页" : "已是第一页", "info");
             return;
           }
-          await loadChapter(reader.current + (forward ? 1 : -1), forward ? 0 : { lastPage: true }, false);
+          const nextIdx = reader.current + (forward ? 1 : -1);
+          const nextPos = forward ? 0 : { lastPage: true };
+          if (reader.kind === "md") {
+            await loadMarkdown(nextIdx, nextPos, false);
+          } else {
+            await loadChapter(nextIdx, nextPos, false);
+          }
           pagedAnchor = captureAnchor();
           scheduleSave();
           return;
@@ -2567,8 +2671,8 @@ createApp({
         if (sel) { onReaderTouchCancel(); return; }
         if (e.cancelable) e.preventDefault();
         swipe.dx = dx;
-        const atStart = reader.page === 0 && !(reader.kind === "text" && reader.current > 0);
-        const atEnd = reader.page >= reader.pages - 1 && !(reader.kind === "text" && reader.current < reader.total - 1);
+        const atStart = reader.page === 0 && !((reader.kind === "text" || reader.kind === "md") && reader.current > 0);
+        const atEnd = reader.page >= reader.pages - 1 && !((reader.kind === "text" || reader.kind === "md") && reader.current < reader.total - 1);
         const shift = (dx > 0 && atStart) || (dx < 0 && atEnd) ? dx * 0.28 : dx;
         const el = readerScrollEl.value;
         if (el) {
@@ -2717,11 +2821,16 @@ createApp({
         const el = readerScrollEl.value;
         if (!el || reader.mdToc.length === 0) return;
         if (isPagedDom()) {
+          const geo = measurePagedGeometry();
+          if (!geo) return;
           let activeId = reader.mdToc[0].id;
           for (let i = 0; i < reader.mdToc.length; i++) {
             const node = el.querySelector("#" + reader.mdToc[i].id);
-            if (node && pageOfNode(node) <= reader.page) activeId = reader.mdToc[i].id;
-            else if (node) break;
+            if (!node) continue;
+            const rects = node.getClientRects();
+            const pg = rects.length ? clamp(Math.floor(startColOfRect(rects[0], geo.origin, geo.vStride) / geo.cols), 0, reader.pages - 1) : 0;
+            if (pg <= reader.page) activeId = reader.mdToc[i].id;
+            else break;
           }
           reader.activeHeading = activeId;
           return;
@@ -2746,10 +2855,14 @@ createApp({
         reader.currentBlock = anchor.block !== undefined ? anchor.block : -1;
         let pct;
         if (reader.kind === "md") {
-          const el = readerScrollEl.value;
-          const max = el ? (el.scrollHeight - el.clientHeight) : 0;
-          const singleScreen = isPagedDom() ? reader.pages <= 1 : max <= 4;
-          pct = singleScreen ? 100 : frac * 100;
+          if (reader.total > 1) {
+            pct = ((reader.current + frac) / Math.max(reader.total, 1)) * 100;
+          } else {
+            const el = readerScrollEl.value;
+            const max = el ? (el.scrollHeight - el.clientHeight) : 0;
+            const singleScreen = isPagedDom() ? reader.pages <= 1 : max <= 4;
+            pct = singleScreen ? 100 : frac * 100;
+          }
           updateActiveHeading();
         } else {
           const total = Math.max(reader.total, 1);
@@ -2786,6 +2899,7 @@ createApp({
             progress: effectiveProgress,
             locator: Object.assign({
               type: "md",
+              chapter: reader.current || 0,
               scrollRatio: frac,
               scroll: frac,
               heading: reader.activeHeading,
@@ -3115,22 +3229,39 @@ createApp({
         return { html: box.innerHTML, toc: toc };
       }
 
-      async function loadMarkdown(position, keepRestoreLock) {
+      async function loadMarkdown(idxOrPos, position, keepRestoreLock) {
         if (!reader.book) return false;
+        let idx = 0;
+        let pos = position;
+        let keepLock = keepRestoreLock;
+        if (typeof idxOrPos === "number" && Number.isFinite(idxOrPos)) {
+          idx = Math.max(0, Math.floor(idxOrPos));
+        } else {
+          pos = idxOrPos;
+          keepLock = Boolean(position);
+        }
         const seq = ++readerLoadSeq;
-        reader.pendingScroll = position;
+        reader.pendingChapter = idx;
+        reader.pendingScroll = pos;
         pagedAnchor = null;
         reader.loading = true;
         reader.error = "";
         isRestoringProgress = true;
 
         try {
-          const data = await fetchChapter(reader.book.rel_key, 0);
+          const data = await fetchChapter(reader.book.rel_key, idx);
           if (seq !== readerLoadSeq || !reader.open) return false;
           reader.title = data.title || reader.title;
           reader.author = data.author || "";
+          if (!reader.chapters.length || reader.chapters.length !== (data.chapters || []).length) {
+            reader.chapters = Array.isArray(data.chapters) ? data.chapters : [];
+          }
+          reader.total = data.total_chapters || 1;
+          reader.current = data.current_chapter || 0;
+          reader.chapterTitle = data.chapter_title || "";
           const rendered = renderMarkdown(data.content || "", reader.book.folder || "");
           reader.mdToc = rendered.toc;
+          reader.activeHeading = rendered.toc.length ? rendered.toc[0].id : "";
           reader.mdRawHtml = rendered.html;
           rebuildMarkdownWithAnnotations(false);
           reader.loading = false;
@@ -3139,7 +3270,7 @@ createApp({
           await new Promise((resolve) => requestAnimationFrame(resolve));
           if (seq !== readerLoadSeq || !reader.open) return false;
 
-          restorePosition(position);
+          restorePosition(pos);
           updateReaderProgress();
           if (isPagedDom()) setTimeout(scheduleRelayout, 280);
           return true;
@@ -3150,7 +3281,7 @@ createApp({
           }
           return false;
         } finally {
-          if (seq === readerLoadSeq && !keepRestoreLock) {
+          if (seq === readerLoadSeq && !keepLock) {
             isRestoringProgress = false;
           }
         }
@@ -4119,9 +4250,12 @@ createApp({
             hadSavedPosition = Boolean(targetPage > 1 || savedProgress > 1);
             restoredOk = await loadPdfBook(targetPage, targetScale, true);
           } else if (reader.kind === "md") {
+            const targetChapter = Number.isInteger(savedLocator.chapter)
+              ? savedLocator.chapter
+              : Math.max(0, Number(savedLocator.chapter || 0));
             const targetRatio = extractScrollRatio(savedLocator);
-            hadSavedPosition = Boolean(targetRatio > 0.01 || savedProgress > 1);
-            restoredOk = await loadMarkdown(savedLocator, true);
+            hadSavedPosition = Boolean(targetChapter > 0 || targetRatio > 0.01 || savedProgress > 1);
+            restoredOk = await loadMarkdown(targetChapter, savedLocator, true);
           } else {
             if (ext === "chm" && savedLocator.chmWeb === true) {
               restoredOk = true;
@@ -4390,14 +4524,18 @@ createApp({
         const loc = reader.book ? parseLocator(reader.book.locator) : {};
         if (reader.kind === "epub") loadEpubBook(reader.epubCurrentCfi || loc.cfi || "", false);
         else if (reader.kind === "pdf") loadPdfBook(reader.current || loc.page || 1, reader.pdfScale, false);
-        else if (reader.kind === "md") loadMarkdown(reader.pendingScroll, false);
+        else if (reader.kind === "md") loadMarkdown(reader.pendingChapter || 0, reader.pendingScroll, false);
         else loadChapter(reader.pendingChapter, reader.pendingScroll, false);
       }
 
       async function goChapter(idx) {
         if (idx < 0 || (reader.total && idx >= reader.total)) return;
         if (window.innerWidth <= 820) reader.tocOpen = false;
-        await loadChapter(idx, 0, false);
+        if (reader.kind === "md") {
+          await loadMarkdown(idx, 0, false);
+        } else {
+          await loadChapter(idx, 0, false);
+        }
         scheduleSave();
       }
 
@@ -4573,7 +4711,13 @@ createApp({
           }
         } else if (reader.kind === "md") {
           const el = readerScrollEl.value;
-          if (el) el.scrollBy({ top: -Math.max(200, el.clientHeight * 0.85), behavior: "smooth" });
+          if (preferPageScroll && el && el.scrollTop > 20) {
+            el.scrollBy({ top: -Math.max(200, el.clientHeight * 0.85), behavior: "smooth" });
+          } else if (reader.total > 1 && reader.current > 0) {
+            prevChapter();
+          } else if (el) {
+            el.scrollBy({ top: -Math.max(200, el.clientHeight * 0.85), behavior: "smooth" });
+          }
         }
       }
 
@@ -4595,7 +4739,14 @@ createApp({
           }
         } else if (reader.kind === "md") {
           const el = readerScrollEl.value;
-          if (el) el.scrollBy({ top: Math.max(200, el.clientHeight * 0.85), behavior: "smooth" });
+          const atBottom = el ? (el.scrollTop + el.clientHeight >= el.scrollHeight - 24) : true;
+          if (preferPageScroll && el && !atBottom) {
+            el.scrollBy({ top: Math.max(200, el.clientHeight * 0.85), behavior: "smooth" });
+          } else if (reader.total > 1 && reader.current < reader.total - 1) {
+            nextChapter();
+          } else if (el) {
+            el.scrollBy({ top: Math.max(200, el.clientHeight * 0.85), behavior: "smooth" });
+          }
         }
       }
 
@@ -4917,7 +5068,7 @@ createApp({
       readerThemes, readerFonts, readerWidthOptions, annotationColors, prefs, reader, readerScrollEl, epubStageEl, epubOverlayEl, epubTouchMode, noteTextareaEl,
       readerThemeKey, readerThemeObj, pickReaderTheme, toggleChmInvert,
       isPaged, viewportWidth, epubCanSpread, isTwoPageMode,
-      onReaderTouchStart, onReaderTouchEnd, onReaderTouchCancel,
+      onReaderTouchStart, onReaderTouchEnd, onReaderTouchCancel, onPdfWheel,
       onStageSwipeStart, onStageSwipeMove, onStageSwipeEnd, onStageSwipeCancel, onEpubTap, onEpubStageClick,
       onEpubOverlayTouchStart, onEpubOverlayTouchEnd, onEpubOverlayTouchCancel, onEpubOverlayClick,
       readerStyle, readerParagraphs, filteredChapters, filteredMdToc,

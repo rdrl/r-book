@@ -176,6 +176,150 @@ def _split_txt_into_chapters(full_text: str, default_title: str) -> List[Dict[st
     return chapters
 
 
+MD_SPLIT_THRESHOLD = 48_000
+MD_CHAPTER_MAX_CHARS = 24_000
+MD_FENCE_RE = re.compile(r"^\s*(```|~~~)")
+MD_HEADING_RE = re.compile(r"^(#{1,3})\s+(.+)$")
+
+
+def _split_md_section_by_size(
+    title: str,
+    text: str,
+    max_chars: int = MD_CHAPTER_MAX_CHARS,
+    use_section_numbering: bool = False,
+) -> List[Dict[str, Any]]:
+    """将超长 Markdown 章节按段落边界切分为多个子章，绝不切断代码围栏。"""
+    if len(text) <= max_chars:
+        return [{"title": title, "content": text}]
+
+    lines = text.split("\n")
+    chunks: List[str] = []
+    buf: List[str] = []
+    buf_len = 0
+    in_fence = False
+    hard_limit = int(max_chars * 1.45)
+
+    for line in lines:
+        if MD_FENCE_RE.match(line):
+            in_fence = not in_fence
+
+        line_len = len(line) + 1
+        is_blank = line.strip() == ""
+        should_break = False
+        if not in_fence and buf:
+            if is_blank and buf_len >= max_chars:
+                should_break = True
+            elif buf_len + line_len >= hard_limit:
+                should_break = True
+
+        if should_break:
+            chunk = "\n".join(buf).strip()
+            if chunk:
+                chunks.append(chunk)
+            buf = []
+            buf_len = 0
+            if is_blank:
+                continue
+
+        buf.append(line)
+        buf_len += line_len
+
+    tail = "\n".join(buf).strip()
+    if tail:
+        # 若尾块很短（小于上限 25%）且已有前块，则合并回前块避免零碎尾巴
+        if chunks and len(tail) < max_chars // 4:
+            chunks[-1] = chunks[-1] + "\n\n" + tail
+        else:
+            chunks.append(tail)
+
+    if not chunks:
+        return [{"title": title, "content": text}]
+    if len(chunks) == 1:
+        return [{"title": title, "content": chunks[0]}]
+
+    total_parts = len(chunks)
+    out: List[Dict[str, Any]] = []
+    for idx, body in enumerate(chunks):
+        if use_section_numbering:
+            part_title = f"第 {idx + 1} 节"
+        else:
+            part_title = f"{title}（{idx + 1}/{total_parts}）"
+        out.append({"title": part_title, "content": body})
+    return out
+
+
+def _split_markdown_into_chapters(
+    normalized: str,
+    default_title: str,
+    split_threshold: int = MD_SPLIT_THRESHOLD,
+    max_chapter_chars: int = MD_CHAPTER_MAX_CHARS,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """解析 Markdown 目录，并在大文档时按标题/段落自动分章，避免移动端单页 DOM 过载。"""
+    lines = normalized.split("\n")
+    headings: List[Tuple[int, int, str]] = []
+    in_fence = False
+    for line_idx, line in enumerate(lines):
+        if MD_FENCE_RE.match(line):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = MD_HEADING_RE.match(line.strip())
+        if m:
+            headings.append((line_idx, len(m.group(1)), m.group(2).strip()))
+
+    toc_list: List[Dict[str, Any]] = [
+        {"level": lvl, "title": htext} for _li, lvl, htext in headings
+    ]
+
+    if len(normalized) <= split_threshold:
+        return (
+            [{"index": 0, "title": default_title, "content": normalized}],
+            toc_list,
+        )
+
+    # 选择切分标题集合：优先 # / ##，不足 2 个时再退到 # / ## / ###
+    split_points = [h for h in headings if h[1] <= 2]
+    if len(split_points) < 2:
+        split_points = headings
+
+    raw_sections: List[Tuple[str, str, bool]] = []
+    if len(split_points) >= 2:
+        first_line = split_points[0][0]
+        preface = "\n".join(lines[:first_line]).strip()
+        if preface:
+            raw_sections.append(("前言", preface, False))
+        for i, (start_line, _lvl, htext) in enumerate(split_points):
+            end_line = split_points[i + 1][0] if i + 1 < len(split_points) else len(lines)
+            body = "\n".join(lines[start_line:end_line]).strip()
+            if body:
+                raw_sections.append((htext[:60] or f"第 {i + 1} 章", body, False))
+    else:
+        raw_sections.append((default_title, normalized, True))
+
+    chapters: List[Dict[str, Any]] = []
+    for sec_title, sec_body, use_sec_num in raw_sections:
+        parts = _split_md_section_by_size(
+            sec_title,
+            sec_body,
+            max_chars=max_chapter_chars,
+            use_section_numbering=use_sec_num,
+        )
+        for part in parts:
+            chapters.append(
+                {
+                    "index": len(chapters),
+                    "title": part["title"],
+                    "content": part["content"],
+                }
+            )
+
+    if not chapters:
+        chapters = [{"index": 0, "title": default_title, "content": normalized}]
+
+    return chapters, toc_list
+
+
 def _parse_and_cache_text_book(abs_path: Path, rel_key: str = "") -> Dict[str, Any]:
     st = abs_path.stat()
     cache_key = (str(abs_path), st.st_mtime)
@@ -199,29 +343,14 @@ def _parse_and_cache_text_book(abs_path: Path, rel_key: str = "") -> Dict[str, A
         raw_bytes = abs_path.read_bytes()
         full_text, enc = _decode_text_deterministic(raw_bytes)
         normalized = full_text.replace("\r\n", "\n").replace("\r", "\n")
-        toc_list: List[Dict[str, Any]] = []
-        for line in normalized.split("\n"):
-            m = re.match(r"^(#{1,3})\s+(.+)$", line.strip())
-            if m:
-                toc_list.append(
-                    {
-                        "level": len(m.group(1)),
-                        "title": m.group(2).strip(),
-                    }
-                )
+        chapters, toc_list = _split_markdown_into_chapters(normalized, abs_path.stem)
         parsed = {
             "title": abs_path.stem,
             "author": "Markdown 文档",
             "encoding": enc,
             "ext": "md",
             "toc": toc_list,
-            "chapters": [
-                {
-                    "index": 0,
-                    "title": abs_path.stem,
-                    "content": normalized,
-                }
-            ],
+            "chapters": chapters,
         }
     else:
         raw_bytes = abs_path.read_bytes()

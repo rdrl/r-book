@@ -764,5 +764,46 @@ uvicorn.run(main.app, host="127.0.0.1", port={cls.port}, log_level="warning")
             self._req("/api/library/refresh-folder", method="POST", json_body={"path": "", "recursive": False})
 
 
+class TestMarkdownChapterSplitting(unittest.TestCase):
+    def test_small_markdown_stays_single_chapter(self):
+        import main as rbook_main
+
+        md = "# 标题一\n\n第一段正文。\n\n## 标题二\n\n第二段正文。\n"
+        chapters, toc = rbook_main._split_markdown_into_chapters(md, "短文档")
+        self.assertEqual(len(chapters), 1)
+        self.assertEqual(chapters[0]["title"], "短文档")
+        self.assertEqual(chapters[0]["content"], md)
+        self.assertEqual(len(toc), 2)
+
+    def test_large_markdown_splits_by_headings_and_size(self):
+        import main as rbook_main
+
+        para = ("这是一段用于测试大 Markdown 自动分章的正文段落，包含足够长度以触发切分。" * 6) + "\n\n"
+        # 构造含前言、两章（其中第二章超长且含代码围栏）的大文档
+        code_block = "```python\n# 代码里的注释不应被当成标题\nx = 1\n```\n\n"
+        md = (
+            "前言内容。\n\n"
+            + "## 第一章 开端\n\n"
+            + (para * 30)
+            + "## 第二章 漫长旅途\n\n"
+            + (para * 120)
+            + code_block
+            + (para * 120)
+        )
+        chapters, toc = rbook_main._split_markdown_into_chapters(
+            md, "长篇小说", split_threshold=1000, max_chapter_chars=12000
+        )
+        # 代码块里的 # 注释不能出现在 toc 中
+        self.assertEqual([t["title"] for t in toc], ["第一章 开端", "第二章 漫长旅途"])
+        self.assertGreaterEqual(len(chapters), 4)
+        self.assertEqual(chapters[0]["title"], "前言")
+        self.assertEqual(chapters[1]["title"], "第一章 开端")
+        # 第二章超长应被二次切块，且所有章内代码围栏成对闭合
+        self.assertTrue(chapters[2]["title"].startswith("第二章 漫长旅途（1/"))
+        for idx, ch in enumerate(chapters):
+            self.assertEqual(ch["index"], idx)
+            self.assertEqual(ch["content"].count("```") % 2, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

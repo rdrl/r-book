@@ -15,7 +15,7 @@
   <link rel="apple-touch-icon" sizes="180x180" href="/static/img/apple-touch-icon.png?v=20261123">
   <link rel="manifest" href="/static/manifest.json?v=20261123">
   <link rel="stylesheet" href="/static/vendor/fonts/fonts.css?v=20261213f">
-  <link rel="stylesheet" href="/static/css/style.css?v=20261213g">
+  <link rel="stylesheet" href="/static/css/style.css?v=20261214a">
   <script>
     /* 首帧前同步主页主题，避免刷新时先闪白再变黑 */
     (function () {
@@ -643,7 +643,7 @@
 
         <!-- 选项卡 1：目录 (TOC) -->
         <template v-if="reader.drawerTab === 'toc'">
-          <input class="toc-search" type="search" v-model="reader.tocQuery" :placeholder="reader.kind === 'md' ? '搜索大纲标题…' : '搜索章节或页码…'">
+          <input class="toc-search" type="search" v-model="reader.tocQuery" :placeholder="(reader.kind === 'md' && reader.total <= 1) ? '搜索大纲标题…' : '搜索章节或页码…'">
           <div class="toc-list">
             <template v-if="reader.chmWeb">
               <button v-for="(item, idx) in filteredChmToc" :key="'chm-toc-' + idx" class="toc-item chm-toc-item"
@@ -654,7 +654,7 @@
                 <span class="toc-text">{{ item.title }}</span>
               </button>
             </template>
-            <template v-else-if="reader.kind === 'md'">
+            <template v-else-if="reader.kind === 'md' && reader.total <= 1">
               <button v-for="h in filteredMdToc" :key="h.id" class="toc-item" :class="['toc-level-' + h.level, { active: reader.activeHeading === h.id }]" @click="scrollToHeading(h.id)">{{ h.text }}</button>
             </template>
             <template v-else-if="reader.kind === 'epub'">
@@ -777,7 +777,14 @@
             </nav>
           </article>
 
-          <article class="reader-page markdown-body" v-if="reader.kind === 'md' && reader.mdHtml && !reader.error" v-html="reader.mdHtml"></article>
+          <article class="reader-page markdown-body" v-if="reader.kind === 'md' && reader.mdHtml && !reader.error">
+            <div class="md-content-host" v-html="reader.mdHtml"></div>
+            <nav class="chapter-nav" v-if="reader.total > 1">
+              <button class="chapter-nav-btn" :disabled="reader.current <= 0 || reader.loading" @click="prevChapter">‹ 上一章</button>
+              <span class="chapter-nav-pos">{{ reader.current + 1 }} / {{ reader.total }}</span>
+              <button class="chapter-nav-btn" :disabled="reader.current >= reader.total - 1 || reader.loading" @click="nextChapter">下一章 ›</button>
+            </nav>
+          </article>
         </div>
       </div>
 
@@ -833,7 +840,7 @@
           title="PDF 原生预览">
         </iframe>
 
-        <div class="pdf-canvas-scroller" v-show="!reader.pdfNativeMode && !reader.error" @click="onReaderStageTap" @touchstart.passive="onStageSwipeStart" @touchend="onStageSwipeEnd">
+        <div class="pdf-canvas-scroller" v-show="!reader.pdfNativeMode && !reader.error" @click="onReaderStageTap" @wheel="onPdfWheel" @touchstart.passive="onStageSwipeStart" @touchend="onStageSwipeEnd">
           <div class="pdf-page-wrap" :class="{ 'tint-on': isPdfNightInverted && readerThemeObj.tint, 'pdf-spread': isTwoPageMode && reader.pdfRightPage > 0 }">
             <div class="pdf-page-slot" :data-pdf-page="reader.current">
               <canvas id="pdf-canvas-mount" class="pdf-canvas" :class="{ 'pdf-night-filter': isPdfNightInverted }"></canvas>
@@ -1016,6 +1023,6 @@
   </transition>
 </div>
 
-<script type="module" src="/static/js/app.js?v=20261213g"></script>
+<script type="module" src="/static/js/app.js?v=20261214a"></script>
 </body>
 </html>
